@@ -35,6 +35,10 @@ data class PaymentRecord(
     val src: String,
     val type: String,
     @SerialName("card_last4") val cardLast4: String? = null,
+    /** 결제수단: 카드, 계좌이체, 간편결제, 자동이체 등 */
+    @SerialName("pay_method") val payMethod: String? = null,
+    /** 출금처: 카드사나 은행 이름 + 끝자리 (예: 삼성카드 1234, 새마을금고 5678) */
+    @SerialName("pay_from") val payFrom: String? = null,
     /** 원 단위 정수, 항상 양수 (취소도 양수, 종류로 구분) */
     val amount: Long? = null,
     /** 할부 개월 수, 일시불은 0 */

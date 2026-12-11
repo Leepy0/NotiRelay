@@ -43,6 +43,8 @@ data class OrderRecord(
     /** 주문 전체 결제금액 (원) */
     @SerialName("order_total") val orderTotal: Long? = null,
     @SerialName("pay_method") val payMethod: String? = null,
+    /** 출금처: 결제수단 줄에 은행·카드 이름이 따로 있을 때 (예: 쿠페이(계좌이체) / 새마을금고 → 새마을금고) */
+    @SerialName("pay_from") val payFrom: String? = null,
 )
 
 object OrderJsonl {
@@ -208,6 +210,8 @@ object MailParsers {
             1 -> payRows[0][0]
             else -> payRows.joinToString(", ") { "${it[0]} ${it.last()}" }
         }
+        // "쿠페이(계좌이체) / 새마을금고"처럼 결제수단이 하나이고 " / " 뒤에 은행·카드 이름이 있으면 출금처로 둔다
+        val payFrom = payRows.singleOrNull()?.get(0)?.takeIf { it.contains(" / ") }?.substringAfterLast(" / ")?.trim()?.ifEmpty { null }
 
         // 상품 표 제목 줄: 수량과 구매금액 칸이 있는 줄. 배송 묶음마다 하나씩 있다
         val headers = body.rows.indices.filter { i ->
@@ -232,7 +236,7 @@ object MailParsers {
                     unitPrice = r.getOrNull(priceAt)?.let(Amounts::first),
                     amount = r.getOrNull(amountAt)?.let(Amounts::first),
                     seller = r.getOrNull(sellerAt)?.takeIf { it.isNotBlank() },
-                    orderTotal = total, payMethod = payMethod,
+                    orderTotal = total, payMethod = payMethod, payFrom = payFrom,
                 )
             }
         }

@@ -45,6 +45,7 @@ class MailParsersTest {
         assertEquals("쿠팡(주)", first.seller)
         assertEquals(33900L, first.orderTotal)
         assertEquals("쿠페이(계좌이체) / 가나은행", first.payMethod)
+        assertEquals("가나은행", first.payFrom)
         assertEquals("2026-12-11T19:24:00+09:00", first.at)
         assertEquals("무선 충전 패드, 블랙", items[1].item)
         assertEquals(2, items[1].qty)

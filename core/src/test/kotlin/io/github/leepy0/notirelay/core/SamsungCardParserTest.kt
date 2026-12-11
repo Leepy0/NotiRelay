@@ -17,6 +17,8 @@ class SamsungCardParserTest {
         val r = Parsers.toRecord(n, DefaultTargets.SRC_SAMSUNGCARD)
         assertEquals(RecordType.APPROVAL, r.type)
         assertEquals("1234", r.cardLast4)
+        assertEquals("카드", r.payMethod)
+        assertEquals("삼성카드 1234", r.payFrom)
         assertEquals(1400L, r.amount)
         assertEquals(0, r.installment)
         assertEquals("2026-12-11T19:38:00+09:00", r.at)
@@ -77,7 +79,7 @@ class SamsungCardParserTest {
         val n = noti("삼성1234승인 홍*동\n1,400원 일시불\n12/11 19:38 시청앞 공영주차장\n결제예정352,100원", at(2026, 12, 11, 19, 38))
         val line = Jsonl.encode(Parsers.toRecord(n, DefaultTargets.SRC_SAMSUNGCARD))
         assertEquals(
-            """{"src":"samsungcard","type":"승인","card_last4":"1234","amount":1400,"installment":0,"at":"2026-12-11T19:38:00+09:00","merchant":"시청앞 공영주차장","due_total":352100}""",
+            """{"src":"samsungcard","type":"승인","card_last4":"1234","pay_method":"카드","pay_from":"삼성카드 1234","amount":1400,"installment":0,"at":"2026-12-11T19:38:00+09:00","merchant":"시청앞 공영주차장","due_total":352100}""",
             line,
         )
         assertEquals(1400L, Jsonl.decode(line).amount)

@@ -281,7 +281,7 @@ private fun RecordItem(row: RecordRow, srcLabel: String) {
     val sub = listOfNotNull(
         r.type,
         srcLabel,
-        r.cardLast4,
+        r.payFrom ?: r.cardLast4,
         r.installment?.let { if (it == 0) "일시불" else "${it}개월" },
         r.origDate?.let { if (r.type == RecordType.CANCEL) "원거래 $it" else "접수 $it" },
     ).joinToString(" · ")
