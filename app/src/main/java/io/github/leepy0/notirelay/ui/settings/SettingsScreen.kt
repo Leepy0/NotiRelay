@@ -2,6 +2,8 @@
 
 package io.github.leepy0.notirelay.ui.settings
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -66,6 +68,13 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current.applicationContext
     val prefs by Prefs.flow(ctx).collectAsStateWithLifecycle()
+    // 수집 대상 목록은 길어서 따로 들어가는 화면으로 뺀다 (설정 화면은 한두 번 스크롤로 끝나게)
+    var targets by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = targets) { targets = false }
+    if (targets) {
+        TargetsScreen(onBack = { targets = false })
+        return
+    }
 
     SubScaffold("설정", onBack) { inner ->
         Column(
@@ -77,7 +86,7 @@ fun SettingsScreen(onBack: () -> Unit) {
         ) {
             PermissionSection()
             MailSection()
-            TargetSection()
+            TargetSummary(onOpen = { targets = true })
 
             SectionHeader("앱")
             SectionCard {
@@ -164,6 +173,49 @@ private fun PermissionSection() {
     }
 }
 
+/** 수집 대상 요약 한 줄: 누르면 목록 화면으로 들어간다 */
+@Composable
+private fun TargetSummary(onOpen: () -> Unit) {
+    val state = dbState { db: Db ->
+        val list = db.targets()
+        Triple(list.count { it.enabled }, list.size, db.candidates(System.currentTimeMillis() - 30 * DAY_MS).size)
+    }
+    SectionHeader("수집 대상")
+    SectionCard {
+        StatusRow(
+            icon = R.drawable.ic_flag,
+            title = "수집 대상 관리",
+            value = when (val s = state) {
+                UiState.Loading, UiState.Empty -> "불러오는 중"
+                is UiState.Error -> "목록을 읽지 못했습니다"
+                is UiState.Content -> {
+                    val (on, total, candidates) = s.data
+                    "켜짐 ${on}곳 / 전체 ${total}곳" + if (candidates > 0) " · 추가 후보 ${candidates}곳" else ""
+                }
+            },
+            ok = if (state is UiState.Error) false else null,
+            modifier = Modifier.clickable(onClick = onOpen),
+            trailing = { AppIcon(R.drawable.ic_chevron_right, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(end = 12.dp)) },
+        )
+    }
+}
+
+/** 수집 대상 화면: 종류별 목록, 추가 후보, 직접 추가 */
+@Composable
+private fun TargetsScreen(onBack: () -> Unit) {
+    SubScaffold("수집 대상", onBack) { inner ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(inner)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+        ) {
+            TargetSection()
+        }
+    }
+}
+
 private data class TargetData(
     val targets: List<Target>,
     /** 출처별 최근 7일 기록 수 */
@@ -240,7 +292,7 @@ private fun TargetSection() {
             )
             groups.forEach { (kind, title, sub) ->
                 val list = data.targets.filter { it.kind == kind }
-                if (list.isNotEmpty()) SectionHeader("수집 대상 · $title", sub = sub)
+                if (list.isNotEmpty()) SectionHeader(title, sub = sub)
                 if (list.isNotEmpty()) SectionCard {
                     list.forEachIndexed { i, t ->
                         if (i > 0) RowDivider()
