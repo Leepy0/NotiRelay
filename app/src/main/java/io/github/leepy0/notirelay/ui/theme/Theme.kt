@@ -51,7 +51,8 @@ private val LightScheme = lightColorScheme(
     surfaceContainer = Color(0xFFFFFFFF),
     surfaceContainerHigh = Color(0xFFE9EBEF),
     surfaceContainerHighest = Color(0xFFE9EBEF),
-    outline = Color(0xFF8D939C),
+    // 입력칸 테두리 등은 배경 대비 3:1 이상 (바이블 기준)
+    outline = Color(0xFF7D838C),
     outlineVariant = Color(0xFFD3D7DE),
     error = Color(0xFFA8201A),
     onError = Color(0xFFFFFFFF),

@@ -32,6 +32,7 @@ import io.github.leepy0.notirelay.data.Db
 import io.github.leepy0.notirelay.data.Prefs
 import io.github.leepy0.notirelay.mail.MailAccounts
 import io.github.leepy0.notirelay.mail.MailClient
+import io.github.leepy0.notirelay.mail.MailException
 import io.github.leepy0.notirelay.mail.MailLogin
 import io.github.leepy0.notirelay.mail.MailProvider
 import io.github.leepy0.notirelay.mail.MailSync
@@ -193,8 +194,12 @@ private fun MailLoginDialog(provider: MailProvider, savedUser: String?, onDone: 
                                 if (MailAccounts.save(ctx, provider, login)) null else "폰에 저장하지 못했습니다. 다시 시도해 주세요."
                             } catch (e: CancellationException) {
                                 throw e
+                            } catch (e: MailException) {
+                                // 이유와 해결법을 담은 문구
+                                e.message
                             } catch (e: Exception) {
-                                e.message ?: "연결하지 못했습니다."
+                                // 예외 원문은 보여 주지 않는다
+                                "${provider.label}에 연결하지 못했습니다 (${e.javaClass.simpleName}). 네트워크를 확인하고 다시 시도해 주세요."
                             }
                         }
                         checking = false
