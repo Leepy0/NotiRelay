@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#1D4ED8</color>
+    <!-- 실행 직후 창 배경 (테마 배경색과 같게 해 깜빡임을 막는다) -->
+    <color name="window_bg">#F3F4F6</color>
+</resources>

@@ -1,0 +1,102 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # 커밋 수로 버전 번호 계산
+
+      - name: Version
+        run: echo "APP_VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # 서명 키: Secret의 base64를 러너 임시 폴더에 풀어 쓴다 (레포와 로그에는 남기지 않음)
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "SIGNING_STORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "HAS_SIGNING=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::서명 Secret이 없어 APK를 게시하지 않습니다 (컴파일만 확인)"
+          fi
+
+      - name: Build
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon :core:test :app:assembleRelease 2>&1 | tee build.log
+
+      # APK + version.json을 'latest' 릴리스에 게시 (매 빌드마다 교체)
+      # version.json: 앱이 새 버전 확인에 사용 (버전, APK sha256, 최근 변경 내역)
+      - name: Publish APK
+        if: env.HAS_SIGNING == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk NotiRelay.apk
+          notes="[]"
+          for c in $(git log -15 --format=%H -- . ':(exclude)*.md' ':(exclude)docs'); do
+            notes=$(jq -c --argjson v "$(git rev-list --count "$c")" --arg s "$(git log -1 --format=%s "$c")" \
+              '. + [{v: $v, s: $s}]' <<< "$notes")
+          done
+          jq -n \
+            --argjson versionCode "$APP_VERSION_CODE" \
+            --arg versionName "0.1.$APP_VERSION_CODE" \
+            --arg sha "$GITHUB_SHA" \
+            --arg sha256 "$(sha256sum NotiRelay.apk | cut -d' ' -f1)" \
+            --argjson size "$(stat -c%s NotiRelay.apk)" \
+            --argjson notes "$notes" \
+            '{versionCode: $versionCode, versionName: $versionName, sha: $sha, sha256: $sha256, size: $size, notes: $notes}' > version.json
+          cat version.json
+          title="0.1.$APP_VERSION_CODE (${GITHUB_SHA::7})"
+          body="NotiRelay 0.1.$APP_VERSION_CODE: NotiRelay.apk"
+          # 릴리스를 지웠다 다시 만들면 그 사이 404가 나므로 자산만 교체한다.
+          # APK를 먼저 올리고 version.json을 마지막에 올려, 앱이 새 버전을 보는 시점엔 APK가 이미 새 것
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest NotiRelay.apk --clobber
+            gh release upload latest version.json --clobber
+            gh release edit latest --title "$title" --notes "$body" --prerelease
+          else
+            gh release create latest NotiRelay.apk version.json \
+              --target "$GITHUB_SHA" --prerelease --title "$title" --notes "$body"
+          fi
+
+      # 성공·실패와 관계없이 빌드 로그 보관
+      - name: Publish log
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f build.log ] || echo "build.log 없음" > build.log
+          gh release view ci-log >/dev/null 2>&1 || \
+            gh release create ci-log --prerelease --title "CI 로그" --notes "마지막 빌드 로그"
+          gh release upload ci-log build.log --clobber
