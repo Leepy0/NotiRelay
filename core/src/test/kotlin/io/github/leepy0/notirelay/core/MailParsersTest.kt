@@ -210,6 +210,197 @@ class MailParsersTest {
         assertEquals("2026-12-10T08:05:00+09:00", r.at)
     }
 
+    /**
+     * 실제 쿠팡 메일 구조 (2026-12 확인): 배송 묶음마다 제목 줄이 thead에 있는 상품 표,
+     * 칸 안의 span·strong, 결제 정보 표 두 개, 받으시는 분 표, 주문번호는 링크에만 있다
+     */
+    private val coupangRealHtml = """
+        <html><body>
+        <table><tbody><tr><td><table><tbody>
+          <tr><td><a href="https://link.coupang.com/re/HOME">쿠팡</a></td></tr>
+          <tr><td><table><tbody><tr><td>
+            <h1>구매하신 내역을 확인해 주세요!</h1>
+            <span>홍*동, 님, 쿠팡에서 주문하신 구매내역을 안내드립니다.</span>
+          </td></tr></tbody></table>
+          <table><tbody><tr><td>
+            <table><tbody>
+              <tr><td colspan="2">로켓배송 상품</td></tr>
+              <tr><td>내일(화) 12/8 도착</td><td><a href="https://link.coupang.com/re/MYORDERDETAIL?pageKey=1234567890123">구매 상세정보 확인 &gt;</a></td></tr>
+            </tbody></table>
+            <table>
+              <thead><tr><th>구매 상세내역</th><th>쿠팡가</th><th>수량</th><th>구매금액</th><th>판매자</th></tr></thead>
+              <tbody><tr>
+                <td><span> 접이식 거치대 6단 세트, 실버, 1세트 </span></td>
+                <td> 8,900원 </td><td> 1 </td><td><strong>8,900원</strong></td><td> 쿠팡(주) </td>
+              </tr></tbody>
+            </table>
+            <table><tbody>
+              <tr><td colspan="2">판매자배송 상품</td></tr>
+              <tr><td>12/10 도착 예정</td><td><a href="https://link.coupang.com/re/MYORDERDETAIL?pageKey=1234567890123">구매 상세정보 확인 &gt;</a></td></tr>
+            </tbody></table>
+            <table>
+              <thead><tr><th>구매 상세내역</th><th>쿠팡가</th><th>수량</th><th>구매금액</th><th>판매자</th></tr></thead>
+              <tbody>
+                <tr><td><span>무선 충전 패드, 블랙</span></td><td>6,000원</td><td>2</td><td><strong>12,000원</strong></td><td>가나상사</td></tr>
+                <tr><td><span>충전 케이블 1m</span></td><td>3,100원</td><td>1</td><td><strong>3,100원</strong></td><td>가나상사</td></tr>
+              </tbody>
+            </table>
+            <table><tbody><tr><td>
+              <div>결제 정보 </div>
+              <table><tbody>
+                <tr><td>상품 가격</td><td>24,000원</td></tr>
+                <tr><td>배송비</td><td>0원</td></tr>
+                <tr><td>즉시할인</td><td>-1,000원</td></tr>
+              </tbody></table>
+              <div></div>
+              <table><tbody>
+                <tr><td>쿠팡캐시</td><td>3,000원</td></tr>
+                <tr><td>가나카드 / 일시불</td><td>20,000원</td></tr>
+                <tr><td>총 결제금액</td><td>23,000원</td></tr>
+              </tbody></table>
+            </td></tr>
+            <tr><td>
+              <div>받으시는 분</div>
+              <table><tbody>
+                <tr><td>받으시는 분</td><td>홍*동</td></tr>
+                <tr><td>연락처</td><td>+8210****0000</td></tr>
+                <tr><td>주소</td><td><span>[000**] </span> 서울특별시 가나구 다라로 ***</td></tr>
+              </tbody></table>
+            </td></tr></tbody></table>
+          </td></tr></tbody></table>
+          <ul><li>자세한 구매내역은 <a href="https://link.coupang.com/re/MYCOUPANGORDER">마이쿠팡&gt;구매내역</a>에서 확인하실 수 있습니다.</li></ul>
+          </td></tr>
+        </tbody></table></td></tr></tbody></table>
+        </body></html>
+    """.trimIndent()
+
+    @Test
+    fun `쿠팡 실제 구조 - 배송 묶음이 여럿이면 모든 묶음의 품목을 한 번씩 읽는다`() {
+        val items = MailParsers.parse(mail("noreply@e.coupang.com", "[쿠팡] 홍*동님 주문하신 내역을 확인해주세요.", coupangRealHtml))!!
+        assertEquals(listOf("접이식 거치대 6단 세트, 실버, 1세트", "무선 충전 패드, 블랙", "충전 케이블 1m"), items.map { it.item })
+        assertEquals(listOf(1, 2, 1), items.map { it.qty })
+        assertEquals(listOf(8900L, 12000L, 3100L), items.map { it.amount })
+        assertEquals(listOf("쿠팡(주)", "가나상사", "가나상사"), items.map { it.seller })
+        for (item in items) {
+            assertEquals("1234567890123", item.orderId)
+            assertEquals(23000L, item.orderTotal)
+            // 결제수단이 둘이면 금액을 붙여 이어 쓴다. 할인·배송비 줄은 결제수단이 아니다
+            assertEquals("쿠팡캐시 3,000원, 가나카드 / 일시불 20,000원", item.payMethod)
+            val line = OrderJsonl.encode(item)
+            assertTrue(!line.contains("홍*동") && !line.contains("0000") && !line.contains("가나구"))
+        }
+    }
+
+    /** 실제 SSG 메일 구조 (2025-11 확인): 상품명은 p 안의 링크, 옵션과 수량은 같은 div 안의 span 두 개 */
+    @Test
+    fun `SSG 실제 구조 - 옵션과 수량이 span으로 한 줄에 붙어 있다`() {
+        val html = """
+            <div>
+            <table><tbody>
+              <tr><td></td><td><a href="#"><img alt="SSG.COM"></a></td></tr>
+              <tr><td><strong>홍*동님,</strong> 2025년 11월 02일(일)에</td></tr>
+              <tr><td><strong>주문이 완료되었습니다.</strong></td></tr>
+            </tbody></table>
+            <table><tbody><tr><td></td><td>
+              <table><tbody>
+                <tr><td></td><td colspan="2"><p>주문번호 │ 202511020A1B2C</p></td><td></td></tr>
+                <tr><td colspan="4"></td></tr>
+                <tr><td></td><td colspan="2"><span> 홍*동 / 010-****-0000 <br> [집] 서울특별시 가나구 다라로 </span></td><td></td></tr>
+                <tr><td></td>
+                  <td><a href="#"><img alt="상품이미지"></a></td>
+                  <td>
+                    <p> 택배배송 · 주식회사 가나 </p>
+                    <p><a href="#"><strong>[가나]</strong> 가나 아기 기저귀 밴드형 4단계 2BOX</a></p>
+                    <div>
+                      <span> 옵션 : 밴드 4단계 26P(3팩+3팩)</span>
+                      <span> 수량 : 1개 </span>
+                    </div>
+                  </td><td></td></tr>
+                <tr><td></td>
+                  <td><a href="#"><img alt="상품이미지"></a></td>
+                  <td>
+                    <p> 쓱배송 · 이마트 </p>
+                    <p><a href="#"><strong>[다라]</strong> 키친타월 6롤</a></p>
+                    <div>
+                      <span> 수량 : 3개 </span>
+                    </div>
+                  </td><td></td></tr>
+              </tbody></table>
+            </td></tr></tbody></table>
+            <table><tbody><tr><td></td><td>
+              <table>
+                <thead><tr><th></th><th colspan="2">결제금액</th><th></th></tr></thead>
+                <tbody><tr><td></td><td>총 결제금액</td><td><p> 45,600원 </p></td><td></td></tr></tbody>
+              </table>
+            </td></tr></tbody></table>
+            <table><tbody><tr><td></td><td>
+              <table>
+                <thead><tr><th></th><th colspan="3">적립예정내역</th><th></th></tr></thead>
+                <tbody><tr><td></td><td colspan="2"> 신세계포인트 </td><td> 68&nbsp;포인트 </td><td></td></tr></tbody>
+              </table>
+            </td></tr></tbody></table>
+            </div>
+        """.trimIndent()
+        val items = MailParsers.parse(mail("ssgadmin@ssg.com", "[SSG.COM] 홍*동 고객님께서 주문하신 상품내역입니다.", html))!!
+        assertEquals(2, items.size)
+        assertEquals("[가나] 가나 아기 기저귀 밴드형 4단계 2BOX, 밴드 4단계 26P(3팩+3팩)", items[0].item)
+        assertEquals(1, items[0].qty)
+        assertEquals("주식회사 가나", items[0].seller)
+        assertEquals("[다라] 키친타월 6롤", items[1].item)
+        assertEquals(3, items[1].qty)
+        assertEquals("이마트", items[1].seller)
+        for (item in items) {
+            assertEquals("202511020A1B2C", item.orderId)
+            assertEquals(45600L, item.orderTotal)
+            val line = OrderJsonl.encode(item)
+            assertTrue(!line.contains("홍*동") && !line.contains("가나구") && !line.contains("0000"))
+        }
+    }
+
+    /** 실제 네이버페이 현장 결제 메일 구조 (2026-12 확인): 표 안의 표, 라벨 칸과 값 칸, 금액 숫자는 span */
+    @Test
+    fun `네이버페이 현장 결제 실제 구조`() {
+        val html = """
+            <span><table><tbody><tr><td align="center"><div><table><tbody>
+              <tr><td colspan="3" height="60"></td></tr>
+              <tr><td width="21"></td><td><table><tbody>
+                <tr><td> 네이버페이로<br><span>결제하신 내역</span>입니다. </td></tr>
+              </tbody></table></td><td width="21"></td></tr>
+              <tr><td rowspan="5" width="21"></td><td><table><tbody>
+                <tr><td> 고객명 </td><td> 홍*동님 </td></tr>
+                <tr><td> 결제번호 </td><td><a href="https://orders.pay.naver.com/instantPay/detail/20261211NP1111111111">20261211NP1111111111</a></td></tr>
+                <tr><td> 결제일자 </td><td>  2026.12.11 19:24 </td></tr>
+                <tr><td colspan="2" height="46"></td></tr>
+              </tbody></table></td><td rowspan="5" width="21"></td></tr>
+              <tr><td><table><tbody>
+                <tr><td> 결제정보 </td></tr>
+                <tr><td><table><tbody>
+                  <tr><td> 가맹점명 </td><td> 가나통닭 </td></tr>
+                  <tr><td colspan="2" height="2"></td></tr>
+                  <tr><td> 총 결제 금액 </td><td><span>44,000</span>원 </td></tr>
+                  <tr><td> ㄴ 상품금액 </td><td><span>44,000</span>원 </td></tr>
+                  <tr><td> 결제수단 </td><td> 카드 간편결제 </td></tr>
+                </tbody></table></td></tr>
+              </tbody></table></td></tr>
+              <tr><td><table><tbody>
+                <tr><td> 최종결제금액 </td><td><span>44,000</span>원 </td></tr>
+              </tbody></table></td></tr>
+              <tr><td><table><tbody>
+                <tr><td> - 결제 내역은 <a href="#">[페이홈 &gt; 결제내역 &gt; 오프라인]</a>에서 확인 가능합니다. </td></tr>
+              </tbody></table></td></tr>
+            </tbody></table></div></td></tr></tbody></table></span>
+        """.trimIndent()
+        val r = MailParsers.parse(mail("naverpayadmin_noreply@navercorp.com", "[네이버페이] 결제하신 내역을 안내해드립니다.", html))!!.single()
+        assertEquals("가나통닭", r.merchant)
+        assertEquals(44000L, r.amount)
+        assertEquals(44000L, r.orderTotal)
+        assertEquals("20261211NP1111111111", r.orderId)
+        assertEquals("카드 간편결제", r.payMethod)
+        assertEquals("2026-12-11T19:24:00+09:00", r.at)
+        assertNull(r.item)
+        assertTrue(!OrderJsonl.encode(r).contains("홍*동"))
+    }
+
     @Test
     fun `모르는 보낸 사람은 null`() {
         assertNull(MailParsers.parse(mail("news@example.com", "주문하신 내역", "<p>12,000원</p>")))

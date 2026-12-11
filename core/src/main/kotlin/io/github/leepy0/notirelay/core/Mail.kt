@@ -56,6 +56,8 @@ class MailBody(
     val rows: List<List<String>>,
     /** 본문을 줄 단위 글자로 (블록 요소마다 줄바꿈) */
     val lines: List<String>,
+    /** 본문 링크 주소들 (주문 상세 링크에서 주문번호를 찾을 때) */
+    val links: List<String> = emptyList(),
 ) {
     /** label이 들어 있는 줄이나 표 칸의 바로 다음 값 */
     fun valueOf(vararg labels: String): String? {
@@ -119,7 +121,8 @@ class MailBody(
                     if (node is Element && node.tagName() in BLOCKS) out.append('\n')
                 }
             })
-            return MailBody(rows, out.lines().map(::clean).filter { it.isNotEmpty() })
+            val links = doc.select("a[href]").map { it.attr("href") }
+            return MailBody(rows, out.lines().map(::clean).filter { it.isNotEmpty() }, links)
         }
 
         /** 줄바꿈 없는 공백(nbsp)과 겹친 공백 정리 */
@@ -173,28 +176,54 @@ object MailParsers {
     /** "주문번호 │ 2025..." 처럼 사이에 구분 기호가 올 수 있다 */
     private val ORDER_ID = Regex("""주문\s*번호[\s:|│]*([0-9A-Za-z-]{8,})""")
 
-    /** 쿠팡: 상품 표의 열 = 상품명 / 쿠팡가 / 수량 / 구매금액 / 판매자 */
+    /** 쿠팡 주문 상세 링크 (link.coupang.com/re/MYORDERDETAIL?pageKey=주문번호) */
+    private val COUPANG_ORDER_LINK = Regex("""MYORDERDETAIL\?pageKey=(\d{8,})""")
+
+    /** 쿠팡 결제 정보에서 결제수단이 아닌 줄 */
+    private fun coupangNotPayment(label: String): Boolean {
+        val c = label.compact()
+        return c.isEmpty() || c == "상품가격" || c == "배송비" || c.contains("할인") || c.contains("적립") || c.contains("결제금액")
+    }
+
+    /**
+     * 쿠팡: 배송 묶음(로켓배송 상품, 판매자배송 상품 등)마다 상품 표가 따로 있고,
+     * 표의 열 = 구매 상세내역(상품명) / 쿠팡가 / 수량 / 구매금액 / 판매자.
+     * 주문번호는 본문 글자에는 없고 "구매 상세정보 확인" 링크에 들어 있다
+     */
     private fun coupang(msg: MailMessage): List<OrderRecord> {
         val body = MailBody.of(msg)
         val at = Times.iso(msg.sentAt)
         val total = body.amountAfter("총 결제금액", "총 결제 금액")
         val orderId = body.lines.firstNotNullOfOrNull { ORDER_ID.find(it)?.groupValues?.get(1) }
+            ?: body.links.firstNotNullOfOrNull { COUPANG_ORDER_LINK.find(it)?.groupValues?.get(1) }
 
-        // 실제 메일의 표 제목 줄: 구매 상세내역 / 쿠팡가 / 수량 / 구매금액 / 판매자 (첫 칸이 상품명 자리)
-        val header = body.rows.indexOfFirst { r -> r.any { it.compact() == "수량" } && r.any { it.compact() == "구매금액" } }
-        // 결제수단 줄은 "총 결제금액" 바로 윗줄 (예: 쿠페이(계좌이체) / 은행 이름 | 금액)
+        // 결제수단: "총 결제금액" 바로 위의 [이름, 금액] 줄들 (예: 쿠페이(계좌이체) / 은행 이름 | 금액).
+        // 하나면 이름만, 여럿이면(쿠팡캐시 + 카드 등) "이름 금액"을 이어 쓴다
         val totalAt = body.rows.indexOfFirst { it.isNotEmpty() && it[0].compact().startsWith("총결제금액") }
-        val payMethod = body.rows.getOrNull(totalAt - 1)
-            ?.takeIf { r -> r.size >= 2 && Amounts.hasAmount(r.last()) && r[0].compact() !in setOf("상품가격", "배송비") }
-            ?.get(0)?.takeIf { it.isNotBlank() }
-        if (header >= 0) {
+        val payRows = if (totalAt <= 0) emptyList() else body.rows.subList(0, totalAt).asReversed()
+            .takeWhile { r -> r.size >= 2 && Amounts.hasAmount(r.last()) && !coupangNotPayment(r[0]) }
+            .asReversed()
+        val payMethod = when (payRows.size) {
+            0 -> null
+            1 -> payRows[0][0]
+            else -> payRows.joinToString(", ") { "${it[0]} ${it.last()}" }
+        }
+
+        // 상품 표 제목 줄: 수량과 구매금액 칸이 있는 줄. 배송 묶음마다 하나씩 있다
+        val headers = body.rows.indices.filter { i ->
+            val r = body.rows[i]
+            r.any { it.compact() == "수량" } && r.any { it.compact() == "구매금액" }
+        }
+        val items = headers.flatMapIndexed { n, header ->
             val h = body.rows[header].map { it.compact() }
             val qtyAt = h.indexOf("수량")
             val priceAt = h.indexOfFirst { it == "쿠팡가" || it == "판매가" || it == "가격" }
             val amountAt = h.indexOf("구매금액")
             val sellerAt = h.indexOf("판매자")
             val nameAt = h.indexOfFirst { it == "상품명" || it == "구매상세내역" }.takeIf { it >= 0 } ?: 0
-            val items = body.rows.drop(header + 1).mapNotNull { r ->
+            // 이 표의 줄: 다음 제목 줄 전까지
+            val end = headers.getOrNull(n + 1) ?: body.rows.size
+            body.rows.subList(header + 1, end).mapNotNull { r ->
                 if (r.size != h.size) return@mapNotNull null
                 val qty = r[qtyAt].trim().toIntOrNull() ?: return@mapNotNull null
                 val name = r[nameAt].takeIf { it.isNotBlank() } ?: return@mapNotNull null
@@ -206,8 +235,8 @@ object MailParsers {
                     orderTotal = total, payMethod = payMethod,
                 )
             }
-            if (items.isNotEmpty()) return items
         }
+        if (items.isNotEmpty()) return items
 
         // 표를 못 찾았을 때: "상품명 8,900원 1 8,900원 판매자" 꼴의 줄
         val flat = Regex("""^(.+?)\s+([\d,]+)\s?원\s+(\d+)\s+([\d,]+)\s?원\s+(.+)$""")
