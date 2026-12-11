@@ -11,6 +11,12 @@ class CollectRulesTest {
     private fun decide(pkg: String, title: String, text: String) =
         CollectRules.decide(Incoming(pkg, title, text, 0L), targets)
 
+    @org.junit.Test
+    fun `AI 비서와 메일 앱 알림은 금액과 결제 낱말이 있어도 버린다`() {
+        org.junit.Assert.assertNull(decide("com.anthropic.aibo", "Claude", "결제 알림 정리가 끝났어요. 합계 6,142,910원"))
+        org.junit.Assert.assertNull(decide("com.google.android.gm", "쿠팡", "주문하신 상품 결제 8,900원"))
+    }
+
     @Test
     fun 금액이_없으면_로그에도_남기지_않는다() {
         assertNull(decide("viva.republica.toss", "토스", "새로운 소식이 있어요"))

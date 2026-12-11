@@ -181,6 +181,22 @@ object MailParsers {
     /** 쿠팡 주문 상세 링크 (link.coupang.com/re/MYORDERDETAIL?pageKey=주문번호) */
     private val COUPANG_ORDER_LINK = Regex("""MYORDERDETAIL\?pageKey=(\d{8,})""")
 
+    /** 쿠팡 결제수단 줄: "[카드 이름]쿠페이(카드) / 일시불" 또는 "쿠페이(계좌이체) / 은행 이름" */
+    private val COUPAY = Regex("""^(.*?)\s*쿠페이\s*\(([^)]+)\)\s*/\s*(.+)$""")
+
+    /**
+     * 쿠팡 결제수단 줄에서 출금처를 뽑는다.
+     * 카드면 "쿠페이(카드)" 앞의 카드 이름(뒤는 할부), 계좌이체면 " / " 뒤의 은행 이름
+     */
+    fun coupangPayFrom(line: String): String? {
+        val m = COUPAY.find(line.trim()) ?: return null
+        val (before, kind, after) = m.destructured
+        return when {
+            kind.contains("카드") -> before.trim().ifEmpty { null }
+            else -> after.trim().ifEmpty { null }
+        }
+    }
+
     /** 쿠팡 결제 정보에서 결제수단이 아닌 줄 */
     private fun coupangNotPayment(label: String): Boolean {
         val c = label.compact()
@@ -210,8 +226,7 @@ object MailParsers {
             1 -> payRows[0][0]
             else -> payRows.joinToString(", ") { "${it[0]} ${it.last()}" }
         }
-        // "쿠페이(계좌이체) / 새마을금고"처럼 결제수단이 하나이고 " / " 뒤에 은행·카드 이름이 있으면 출금처로 둔다
-        val payFrom = payRows.singleOrNull()?.get(0)?.takeIf { it.contains(" / ") }?.substringAfterLast(" / ")?.trim()?.ifEmpty { null }
+        val payFrom = payRows.singleOrNull()?.get(0)?.let(::coupangPayFrom)
 
         // 상품 표 제목 줄: 수량과 구매금액 칸이 있는 줄. 배송 묶음마다 하나씩 있다
         val headers = body.rows.indices.filter { i ->

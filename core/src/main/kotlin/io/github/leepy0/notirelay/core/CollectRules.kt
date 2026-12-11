@@ -28,6 +28,20 @@ object CollectRules {
     /** 결제 알림에 나오는 낱말 */
     val PAY_WORDS = listOf("승인", "취소", "결제", "출금", "입금", "이체", "자동납부")
 
+    /**
+     * 결제 알림을 보내지 않는 앱: 금액과 "결제" 같은 낱말이 있어도 로그에도 남기지 않는다.
+     * AI 비서·메신저 대화, 메일 앱 알림(주문 메일은 메일 품목 읽기로 따로 읽는다), 이 앱 자신
+     */
+    val NOT_PAYMENT_APPS = setOf(
+        "io.github.leepy0.notirelay",
+        "com.anthropic.claude", "com.anthropic.aibo",
+        "com.openai.chatgpt", "com.google.android.apps.bard",
+        "com.Slack", "com.discord", "org.telegram.messenger", "jp.naver.line.android",
+        "com.whatsapp", "com.facebook.orca", "com.instagram.android",
+        "com.google.android.gm", "com.nhn.android.mail", "com.samsung.android.email.provider",
+        "com.microsoft.office.outlook", "net.daum.android.mail",
+    )
+
     private const val WEB_SENT = "[Web발신]"
     private const val AD = "(광고)"
 
@@ -37,6 +51,7 @@ object CollectRules {
         val body = n.text
         // 금액이 없는 알림은 결제 알림이 아니다: 로그에도 남기지 않는다
         if (!Amounts.hasAmount(body)) return null
+        if (n.pkg in NOT_PAYMENT_APPS) return null
 
         val kakaoSenders = targets.filter { it.kind == TargetKind.KAKAO_SENDER }
         val smsApps = targets.filter { it.kind == TargetKind.SMS_APP }

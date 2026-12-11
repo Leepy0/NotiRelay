@@ -70,9 +70,17 @@ fun SettingsScreen(onBack: () -> Unit) {
     val prefs by Prefs.flow(ctx).collectAsStateWithLifecycle()
     // 수집 대상 목록은 길어서 따로 들어가는 화면으로 뺀다 (설정 화면은 한두 번 스크롤로 끝나게)
     var targets by rememberSaveable { mutableStateOf(false) }
-    BackHandler(enabled = targets) { targets = false }
+    var payGroups by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = targets || payGroups) {
+        targets = false
+        payGroups = false
+    }
     if (targets) {
         TargetsScreen(onBack = { targets = false })
+        return
+    }
+    if (payGroups) {
+        PayGroupsScreen(onBack = { payGroups = false })
         return
     }
 
@@ -87,6 +95,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             PermissionSection()
             MailSection()
             TargetSummary(onOpen = { targets = true })
+            PayGroupSummary(onOpen = { payGroups = true })
 
             SectionHeader("앱")
             SectionCard {

@@ -5,7 +5,10 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import io.github.leepy0.notirelay.core.CollectRules
 import io.github.leepy0.notirelay.core.DefaultTargets
+import io.github.leepy0.notirelay.core.MailParsers
+import io.github.leepy0.notirelay.core.PayGroups
 import io.github.leepy0.notirelay.core.Jsonl
 import io.github.leepy0.notirelay.core.OrderJsonl
 import io.github.leepy0.notirelay.core.OrderRecord
@@ -57,12 +60,16 @@ data class Candidate(val sender: String, val count: Int)
  * 폰 안의 저장소 (SQLite). 폰의 DB가 기준이고 Drive 파일은 여기서 다시 만들어 덮어쓴다.
  * 쓰기가 일어나면 changes 값이 올라가고, 화면은 그 값을 보고 다시 읽는다
  */
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 3) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 4) {
 
     companion object {
         const val KIND_PAYMENT = "payment"
         const val KIND_LOG = "log"
         const val KIND_ORDER = "order"
+        /** Drive meta 폴더의 파일 (dirty_days의 day 자리에 파일 이름을 둔다) */
+        const val KIND_META = "meta"
+        const val META_PAY_GROUPS = "pay_groups"
+        private const val KV_PAY_GROUPS = "pay_groups"
 
         @Volatile
         private var instance: Db? = null
@@ -165,6 +172,49 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         if (oldVersion < 2) createKv(db)
         // 3: 주문 메일 표 추가
         if (oldVersion < 3) createMail(db)
+        // 4: 결제수단·출금처 칸을 이미 저장한 기록에 채우고, 결제 앱이 아닌 앱의 기록을 지운다
+        if (oldVersion < 4) backfillPayFrom(db)
+    }
+
+    /** 0.1.10 이전에 저장한 기록 손보기. 바뀐 날짜는 Drive 파일을 다시 올린다 */
+    private fun backfillPayFrom(db: SQLiteDatabase) {
+        fun dirty(kind: String, day: String) = db.insertWithOnConflict(
+            "dirty_days", null,
+            ContentValues().apply {
+                put("kind", kind)
+                put("day", day)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE,
+        )
+        // 삼성카드: 카드 끝 4자리로 출금처를 채운다
+        db.rawQuery("SELECT id, day, json FROM records WHERE src = ?", arrayOf(DefaultTargets.SRC_SAMSUNGCARD)).use { c ->
+            while (c.moveToNext()) {
+                val r = runCatching { Jsonl.decode(c.getString(2)) }.getOrNull() ?: continue
+                val last4 = r.cardLast4 ?: continue
+                if (r.payFrom != null) continue
+                val fixed = r.copy(payMethod = "카드", payFrom = "삼성카드 $last4")
+                db.update("records", ContentValues().apply { put("json", Jsonl.encode(fixed)) }, "id = ?", arrayOf(c.getLong(0).toString()))
+                dirty(KIND_PAYMENT, c.getString(1))
+            }
+        }
+        // 쿠팡 주문: 결제수단 줄에서 카드 이름이나 은행 이름을 출금처로
+        db.rawQuery("SELECT id, day, json FROM orders WHERE src = 'coupang'", null).use { c ->
+            while (c.moveToNext()) {
+                val r = runCatching { OrderJsonl.decode(c.getString(2)) }.getOrNull() ?: continue
+                if (r.payFrom != null) continue
+                val from = r.payMethod?.takeIf { !it.contains(", ") }?.let(MailParsers::coupangPayFrom) ?: continue
+                db.update("orders", ContentValues().apply { put("json", OrderJsonl.encode(r.copy(payFrom = from))) }, "id = ?", arrayOf(c.getLong(0).toString()))
+                dirty(KIND_ORDER, c.getString(1))
+            }
+        }
+        // 결제 알림을 보내지 않는 앱(AI 비서, 메신저, 메일 앱)에서 잘못 저장된 기록
+        for (pkg in CollectRules.NOT_PAYMENT_APPS) {
+            val days = ArrayList<String>()
+            db.rawQuery("SELECT DISTINCT day FROM records WHERE src = ?", arrayOf(pkg)).use { c -> while (c.moveToNext()) days += c.getString(0) }
+            if (days.isEmpty()) continue
+            db.delete("records", "src = ?", arrayOf(pkg))
+            days.forEach { dirty(KIND_PAYMENT, it) }
+        }
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -461,6 +511,34 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
 
     fun clearDirty(kind: String, day: String) {
         writableDatabase.delete("dirty_days", "kind = ? AND day = ?", arrayOf(kind, day))
+    }
+
+    // ---------- 결제수단 분류 ----------
+
+    /** 출금처 → 분류 (개인·생활비·특수) */
+    fun payGroups(): Map<String, String> = PayGroups.decode(kv(KV_PAY_GROUPS))
+
+    /** group이 null이면 분류를 지운다. Drive의 meta/pay_groups.json을 다시 올리도록 표시한다 */
+    fun setPayGroup(payFrom: String, group: String?) {
+        val map = payGroups().toMutableMap()
+        if (group == null) map.remove(payFrom) else map[payFrom] = group
+        setKv(KV_PAY_GROUPS, PayGroups.encode(map))
+        markDirty(KIND_META, META_PAY_GROUPS)
+        touched()
+    }
+
+    fun payGroupsJson(): String = PayGroups.encode(payGroups())
+
+    /** 기록과 주문 품목에 나온 출금처와 건수 (많은 순). 분류만 남은 출금처도 0건으로 넣는다 */
+    fun payFroms(): List<Pair<String, Int>> {
+        val counts = HashMap<String, Int>()
+        val like = "%\"pay_from\"%"
+        query("SELECT json FROM records WHERE json LIKE ?", like) { c -> c.getString(0) }
+            .forEach { j -> runCatching { Jsonl.decode(j).payFrom }.getOrNull()?.let { counts.merge(it, 1) { a, b -> a + b } } }
+        query("SELECT json FROM orders WHERE json LIKE ?", like) { c -> c.getString(0) }
+            .forEach { j -> runCatching { OrderJsonl.decode(j).payFrom }.getOrNull()?.let { counts.merge(it, 1) { a, b -> a + b } } }
+        payGroups().keys.forEach { counts.putIfAbsent(it, 0) }
+        return counts.entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key }).map { it.key to it.value }
     }
 
     // ---------- 작은 값 ----------

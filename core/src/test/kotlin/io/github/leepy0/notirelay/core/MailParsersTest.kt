@@ -403,6 +403,15 @@ class MailParsersTest {
     }
 
     @Test
+    fun `쿠팡 결제수단 줄에서 출금처 - 카드는 앞의 카드 이름, 계좌이체는 뒤의 은행`() {
+        assertEquals("가나카드", MailParsers.coupangPayFrom("가나카드쿠페이(카드) / 일시불"))
+        assertEquals("가나카드", MailParsers.coupangPayFrom("가나카드 쿠페이(카드) / 3개월"))
+        assertEquals("다라은행", MailParsers.coupangPayFrom("쿠페이(계좌이체) / 다라은행"))
+        assertNull(MailParsers.coupangPayFrom("쿠페이(카드) / 일시불"))
+        assertNull(MailParsers.coupangPayFrom("쿠팡캐시"))
+    }
+
+    @Test
     fun `모르는 보낸 사람은 null`() {
         assertNull(MailParsers.parse(mail("news@example.com", "주문하신 내역", "<p>12,000원</p>")))
     }

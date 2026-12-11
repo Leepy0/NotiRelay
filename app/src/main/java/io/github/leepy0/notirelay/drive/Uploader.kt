@@ -44,10 +44,11 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
  *   NotiRelay/raw/order/YYYY-MM/YYYY-MM-DD.jsonl    주문 메일에서 읽은 품목
  *   NotiRelay/log/YYYY-MM/YYYY-MM-DD.jsonl          기록되지 않은 금액 알림 (후보 로그)
  *   NotiRelay/meta/sync_log.jsonl                   업로드 이력
+ *   NotiRelay/meta/pay_groups.json                  결제수단 분류 (출금처 → 개인·생활비·특수)
  */
 object Uploader {
     const val ROOT = "NotiRelay"
-    private val KINDS = listOf(Db.KIND_PAYMENT, Db.KIND_ORDER, Db.KIND_LOG)
+    private val KINDS = listOf(Db.KIND_PAYMENT, Db.KIND_ORDER, Db.KIND_LOG, Db.KIND_META)
 
     /** 진행 상태. null이면 쉬는 중 */
     data class Progress(val done: Int, val total: Int)
@@ -122,9 +123,10 @@ object Uploader {
                                 val n = when (kind) {
                                     Db.KIND_PAYMENT -> uploadPayments(drive, db, day)
                                     Db.KIND_ORDER -> uploadOrders(drive, db, day)
+                                    Db.KIND_META -> uploadMeta(drive, db, day)
                                     else -> uploadLogs(drive, db, day)
                                 }
-                                uploaded[kind] = (uploaded[kind] ?: 0) + n
+                                if (kind != Db.KIND_META) uploaded[kind] = (uploaded[kind] ?: 0) + n
                                 files++
                             } catch (e: CancellationException) {
                                 throw e
@@ -166,10 +168,25 @@ object Uploader {
         else -> "알 수 없는 오류 (${e.javaClass.simpleName}). 잠시 뒤 다시 시도합니다."
     }
 
+    /** meta 폴더 파일. 지금은 결제수단 분류 하나 */
+    private suspend fun uploadMeta(drive: Drive, db: Db, name: String): Int {
+        if (name == Db.META_PAY_GROUPS) {
+            val body = db.payGroupsJson().toByteArray()
+            val id = retryFolders(drive) { drive.put(drive.folder(listOf(ROOT, "meta")), "pay_groups.json", db.kv("file:pay_groups"), body) }
+            db.setKv("file:pay_groups", id)
+        }
+        db.clearDirty(Db.KIND_META, name)
+        return 0
+    }
+
     /** 그날 결제 기록 파일을 통째로 덮어쓴다. 돌려주는 값은 줄 수 */
     private suspend fun uploadPayments(drive: Drive, db: Db, day: String): Int {
         val lines = db.recordLines(day)
         if (lines.isEmpty()) {
+            // 기록을 지워 그날이 비었으면, 이미 올린 파일도 빈 파일로 덮어쓴다
+            if (db.kv("file:payment:$day") != null) {
+                putDayFile(drive, db, listOf(ROOT, "raw", "payment", day.substring(0, 7)), "file:payment:$day", day, ByteArray(0))
+            }
             db.clearDirty(Db.KIND_PAYMENT, day)
             return 0
         }

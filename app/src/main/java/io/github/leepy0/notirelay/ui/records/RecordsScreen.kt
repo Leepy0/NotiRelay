@@ -67,6 +67,8 @@ private data class RecordsData(
     /** 주문 메일에서 읽은 그날의 품목 */
     val orders: List<OrderRow>,
     val labels: Map<String, String>,
+    /** 결제수단 분류 (출금처 → 개인·생활비·특수) */
+    val groups: Map<String, String>,
 )
 
 /** 필터 값: 주문 품목만 보기 */
@@ -94,7 +96,7 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     var pickDate by remember { mutableStateOf(false) }
 
-    val state = dbState(dayText) { db: Db -> RecordsData(db.records(dayText), db.orders(dayText), sourceLabels(db.targets())) }
+    val state = dbState(dayText) { db: Db -> RecordsData(db.records(dayText), db.orders(dayText), sourceLabels(db.targets()), db.payGroups()) }
 
     TabScaffold("기록", onOpenSettings) { inner ->
         Column(Modifier.fillMaxSize().padding(inner)) {
@@ -152,12 +154,12 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                                     ListCaption(if (waiting > 0) "결제 ${rows.size}건 · 올리지 않은 기록 ${waiting}건" else "결제 ${rows.size}건")
                                 }
                                 items(rows, key = { "r${it.id}" }) { row ->
-                                    RecordItem(row, s.data.labels[row.record.src] ?: row.record.src)
+                                    RecordItem(row, s.data.labels[row.record.src] ?: row.record.src, s.data.groups)
                                 }
                             }
                             if (orders.isNotEmpty()) {
                                 item(key = "orders") { ListCaption("주문 품목 ${orders.size}건 · 주문 메일에서 읽음") }
-                                items(orders, key = { "o${it.id}" }) { row -> OrderItem(row) }
+                                items(orders, key = { "o${it.id}" }) { row -> OrderItem(row, s.data.groups) }
                             }
                         }
                     }
@@ -201,7 +203,7 @@ private fun ListCaption(text: String) {
 
 /** 주문 메일에서 읽은 품목 한 줄 */
 @Composable
-private fun OrderItem(row: OrderRow) {
+private fun OrderItem(row: OrderRow, groups: Map<String, String>) {
     val r = row.record
     val scheme = MaterialTheme.colorScheme
     val sub = listOfNotNull(
@@ -209,6 +211,7 @@ private fun OrderItem(row: OrderRow) {
         r.qty?.let { "수량 $it" },
         r.seller ?: r.merchant,
         r.payMethod,
+        r.payFrom?.let { groups[it] },
     ).joinToString(" · ")
     SectionCard {
         Row(
@@ -265,7 +268,7 @@ private fun DateBar(day: LocalDate, isToday: Boolean, onPrev: () -> Unit, onNext
 
 /** 기록 한 건. unknown은 경고 배경과 아이콘으로 구분하고, 누르면 원문을 보여 준다 */
 @Composable
-private fun RecordItem(row: RecordRow, srcLabel: String) {
+private fun RecordItem(row: RecordRow, srcLabel: String, groups: Map<String, String>) {
     val r = row.record
     val unknown = r.type == RecordType.UNKNOWN
     val extra = LocalExtraColors.current
@@ -282,6 +285,7 @@ private fun RecordItem(row: RecordRow, srcLabel: String) {
         r.type,
         srcLabel,
         r.payFrom ?: r.cardLast4,
+        r.payFrom?.let { groups[it] },
         r.installment?.let { if (it == 0) "일시불" else "${it}개월" },
         r.origDate?.let { if (r.type == RecordType.CANCEL) "원거래 $it" else "접수 $it" },
     ).joinToString(" · ")
