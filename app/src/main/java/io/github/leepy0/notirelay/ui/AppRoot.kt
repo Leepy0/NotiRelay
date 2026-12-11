@@ -84,7 +84,7 @@ fun AppRoot(openSettings: Boolean, onOpenSettingsHandled: () -> Unit) {
                 val toSettings = { settings = true }
                 when {
                     settings -> SettingsScreen(onBack = { settings = false })
-                    tab == Tab.HOME -> HomeScreen(onOpenSettings = toSettings)
+                    tab == Tab.HOME -> HomeScreen(onOpenSettings = toSettings, onOpenRecords = { tab = Tab.RECORDS })
                     tab == Tab.RECORDS -> RecordsScreen(onOpenSettings = toSettings)
                     else -> RawLogScreen(onOpenSettings = toSettings)
                 }

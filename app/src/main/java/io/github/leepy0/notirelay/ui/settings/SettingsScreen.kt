@@ -11,32 +11,54 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.leepy0.notirelay.R
+import io.github.leepy0.notirelay.core.Target
+import io.github.leepy0.notirelay.core.TargetKind
+import io.github.leepy0.notirelay.data.Candidate
+import io.github.leepy0.notirelay.data.Db
 import io.github.leepy0.notirelay.data.Prefs
+import io.github.leepy0.notirelay.system.Access
 import io.github.leepy0.notirelay.ui.SubScaffold
 import io.github.leepy0.notirelay.ui.ago
+import io.github.leepy0.notirelay.ui.components.AppIcon
+import io.github.leepy0.notirelay.ui.components.ErrorCard
+import io.github.leepy0.notirelay.ui.components.RowDivider
 import io.github.leepy0.notirelay.ui.components.SectionCard
 import io.github.leepy0.notirelay.ui.components.SectionHeader
+import io.github.leepy0.notirelay.ui.components.StatusRow
+import io.github.leepy0.notirelay.ui.components.UiState
+import io.github.leepy0.notirelay.ui.components.dbState
+import io.github.leepy0.notirelay.ui.components.rememberRefreshTick
 import io.github.leepy0.notirelay.update.ApkInstaller
 import io.github.leepy0.notirelay.update.Updater
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 @Composable
@@ -52,14 +74,259 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
+            PermissionSection()
+            TargetSection()
+
             SectionHeader("앱")
             SectionCard {
                 UpdateSection(checkedAt = prefs.updateCheckedAt)
-                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                RowDivider()
                 ThemeSection(current = prefs.theme, onPick = { mode -> Prefs.update(ctx) { it.copy(theme = mode) } })
             }
         }
     }
+}
+
+/** 계정과 권한: 지금 상태와 고치는 버튼을 한 줄에 둔다 */
+@Composable
+private fun PermissionSection() {
+    val ctx = LocalContext.current.applicationContext
+    val tick = rememberRefreshTick()
+    val access = remember(tick) { Access.notificationAccess(ctx) }
+    val battery = remember(tick) { Access.batteryExempt(ctx) }
+
+    SectionHeader("계정과 권한")
+    SectionCard {
+        StatusRow(
+            icon = R.drawable.ic_bell,
+            title = "알림 접근",
+            value = if (access) "켜짐" else "꺼짐 · 결제 알림을 받을 수 없습니다",
+            ok = access,
+            trailing = { TextButton(onClick = { Access.openNotificationAccess(ctx) }) { Text(if (access) "설정" else "켜기") } },
+        )
+        if (!access) {
+            Text(
+                "스위치가 잠겨 있으면 앱 정보 화면 오른쪽 위 메뉴에서 \"제한된 설정 허용\"을 먼저 누릅니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 52.dp, end = 16.dp),
+            )
+            TextButton(onClick = { Access.openAppInfo(ctx) }, modifier = Modifier.padding(start = 40.dp)) { Text("앱 정보 열기") }
+        }
+        RowDivider()
+        if (battery) {
+            StatusRow(icon = R.drawable.ic_battery, title = "배터리 최적화 제외", value = "제외됨", ok = true)
+        } else {
+            StatusRow(
+                icon = R.drawable.ic_battery,
+                title = "배터리 최적화 제외",
+                value = "제외 안 됨 · 화면이 꺼지면 수집이 멈출 수 있습니다",
+                ok = false,
+                trailing = { TextButton(onClick = { Access.requestBatteryExempt(ctx) }) { Text("제외하기") } },
+            )
+        }
+        RowDivider()
+        StatusRow(
+            icon = R.drawable.ic_cloud,
+            title = "Google Drive",
+            value = "다음 버전에서 연결합니다",
+            ok = null,
+        )
+    }
+}
+
+private data class TargetData(
+    val targets: List<Target>,
+    /** 출처별 최근 7일 기록 수 */
+    val counts: Map<String, Int>,
+    /** 목록에 없지만 결제 알림처럼 보인 카카오톡 발신자 (최근 30일) */
+    val candidates: List<Candidate>,
+)
+
+private const val DAY_MS = 24L * 60 * 60_000
+
+/** 수집 대상: 종류별로 묶어 켜고 끈다. 목록에 없는 곳은 직접 추가하거나 후보에서 고른다 */
+@Composable
+private fun TargetSection() {
+    val ctx = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var adding by rememberSaveable { mutableStateOf(false) }
+    // 스위치는 누르는 즉시 바뀌어 보이게 하고, DB에는 뒤에서 쓴다
+    val pendingSwitch = remember { mutableStateMapOf<String, Boolean>() }
+
+    val state = dbState { db: Db ->
+        val now = System.currentTimeMillis()
+        TargetData(db.targets(), db.countsBySrc(now - 7 * DAY_MS), db.candidates(now - 30 * DAY_MS))
+    }
+    val write: (suspend (Db) -> Unit) -> Unit = { work ->
+        scope.launch(Dispatchers.IO) { runCatching { work(Db.get(ctx)) } }
+    }
+
+    when (val s = state) {
+        UiState.Loading -> {
+            SectionHeader("수집 대상")
+            SectionCard { LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(16.dp)) }
+        }
+        UiState.Empty -> Unit
+        is UiState.Error -> {
+            SectionHeader("수집 대상")
+            ErrorCard(
+                title = "수집 대상을 읽지 못했습니다",
+                body = "폰 안의 저장소를 여는 중 문제가 생겼습니다 (${s.message}).",
+                actionLabel = "다시 시도",
+                onAction = { Db.refresh() },
+            )
+        }
+        is UiState.Content -> {
+            val data = s.data
+            if (data.candidates.isNotEmpty()) {
+                SectionHeader("추가 후보", sub = "목록에 없는 카카오톡 발신자가 결제 알림처럼 보이는 메시지를 보냈습니다. 본문은 저장하지 않았습니다.")
+                SectionCard {
+                    data.candidates.forEachIndexed { i, c ->
+                        if (i > 0) RowDivider()
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(c.sender, style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    "최근 30일 ${c.count}건",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(onClick = {
+                                write { it.addTarget(Target(TargetKind.KAKAO_SENDER, c.sender, c.sender)) }
+                            }) { Text("수집 대상에 추가") }
+                        }
+                    }
+                }
+            }
+
+            val groups = listOf(
+                Triple(TargetKind.KAKAO_SENDER, "카카오톡 알림톡 발신자", "발신자 이름이 목록과 같을 때만 수집합니다."),
+                Triple(TargetKind.APP, "앱", "금액이 들어 있는 알림을 수집합니다."),
+                Triple(TargetKind.SMS_APP, "문자 앱", "[Web발신] 문자만 수집합니다."),
+            )
+            groups.forEach { (kind, title, sub) ->
+                val list = data.targets.filter { it.kind == kind }
+                if (list.isNotEmpty()) SectionHeader("수집 대상 · $title", sub = sub)
+                if (list.isNotEmpty()) SectionCard {
+                    list.forEachIndexed { i, t ->
+                        if (i > 0) RowDivider()
+                        val on = pendingSwitch[t.id] ?: t.enabled
+                        val count = data.counts[t.srcValue] ?: 0
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                                Text(t.label, style = MaterialTheme.typography.bodyLarge)
+                                val detail = listOfNotNull(
+                                    t.key.takeIf { kind != TargetKind.KAKAO_SENDER },
+                                    "최근 7일 ${count}건".takeIf { count > 0 },
+                                ).joinToString(" · ")
+                                if (detail.isNotEmpty()) {
+                                    Text(
+                                        detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = on,
+                                onCheckedChange = { next ->
+                                    pendingSwitch[t.id] = next
+                                    write { it.setTargetEnabled(t.id, next) }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(onClick = { adding = true }, modifier = Modifier.padding(top = 16.dp)) {
+                AppIcon(R.drawable.ic_plus, size = 20.dp)
+                Text("수집 대상 추가", modifier = Modifier.padding(start = 8.dp))
+            }
+        }
+    }
+
+    if (adding) {
+        AddTargetDialog(
+            onDismiss = { adding = false },
+            onAdd = { target ->
+                adding = false
+                pendingSwitch.remove(target.id)
+                write { it.addTarget(target) }
+            },
+        )
+    }
+}
+
+/** 수집 대상 추가: 앱은 패키지 이름, 카카오톡은 발신자 이름으로 구분한다 */
+@Composable
+private fun AddTargetDialog(onDismiss: () -> Unit, onAdd: (Target) -> Unit) {
+    var kakao by rememberSaveable { mutableStateOf(false) }
+    var key by rememberSaveable { mutableStateOf("") }
+    var label by rememberSaveable { mutableStateOf("") }
+    val cleanKey = key.trim()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("수집 대상 추가") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = !kakao,
+                        onClick = { kakao = false },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    ) { Text("앱") }
+                    SegmentedButton(
+                        selected = kakao,
+                        onClick = { kakao = true },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    ) { Text("카카오톡 발신자") }
+                }
+                OutlinedTextField(
+                    value = key,
+                    onValueChange = { key = it },
+                    label = { Text(if (kakao) "발신자 이름" else "패키지 이름") },
+                    supportingText = {
+                        Text(
+                            if (kakao) "카카오톡 알림 제목에 보이는 이름 그대로 적습니다."
+                            else "원본 로그를 펼치면 \"앱\" 칸에 패키지 이름이 보입니다.",
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!kakao) {
+                    OutlinedTextField(
+                        value = label,
+                        onValueChange = { label = it },
+                        label = { Text("화면에 보일 이름 (비워 두면 패키지 이름)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = cleanKey.isNotEmpty(),
+                onClick = {
+                    val kind = if (kakao) TargetKind.KAKAO_SENDER else TargetKind.APP
+                    onAdd(Target(kind, cleanKey, if (kakao) cleanKey else label.trim().ifEmpty { cleanKey }))
+                },
+            ) { Text("추가") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } },
+    )
 }
 
 /** 버전, 새 버전 확인, 받기와 설치 */

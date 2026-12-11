@@ -17,6 +17,8 @@ data class AppState(
     val updateNotifiedVersion: Int = 0,
     /** 마지막으로 실행한 앱 버전 (업데이트 뒤 받은 APK 정리에 쓴다) */
     val lastRunVersion: Long = 0,
+    /** 결제 알림(금액이 든 알림)을 마지막으로 받은 시각 */
+    val lastReceivedAt: Long = 0,
 )
 
 /** SharedPreferences에 JSON 한 덩어리로 저장하고, 화면은 flow로 구독한다 */

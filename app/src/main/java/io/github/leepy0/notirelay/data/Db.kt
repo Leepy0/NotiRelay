@@ -1,0 +1,309 @@
+package io.github.leepy0.notirelay.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import io.github.leepy0.notirelay.core.DefaultTargets
+import io.github.leepy0.notirelay.core.Jsonl
+import io.github.leepy0.notirelay.core.PaymentRecord
+import io.github.leepy0.notirelay.core.Target
+import io.github.leepy0.notirelay.core.TargetKind
+import io.github.leepy0.notirelay.core.Verdict
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+
+/** 원본 로그 한 줄: 금액이 들어 있던 알림과 판정 결과 */
+data class LogRow(
+    val id: Long,
+    val receivedAt: Long,
+    val pkg: String,
+    val title: String,
+    /** 본문. 목록에 없는 메신저 발신자의 알림은 비어 있다 */
+    val body: String,
+    val verdict: Verdict,
+    val reason: String,
+    val src: String?,
+    val extras: String,
+    /** 저장된 경우 기록의 jsonl 한 줄 */
+    val recordJson: String?,
+)
+
+/** 결제 기록 한 건 */
+data class RecordRow(
+    val id: Long,
+    val receivedAt: Long,
+    val day: String,
+    val record: PaymentRecord,
+    val uploaded: Boolean,
+)
+
+/** 목록에 없지만 결제 알림처럼 보이는 카카오톡 발신자 */
+data class Candidate(val sender: String, val count: Int)
+
+/**
+ * 폰 안의 저장소 (SQLite). 폰의 DB가 기준이고 Drive 파일은 여기서 다시 만들어 덮어쓴다.
+ * 쓰기가 일어나면 changes 값이 올라가고, 화면은 그 값을 보고 다시 읽는다
+ */
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 1) {
+
+    companion object {
+        const val KIND_PAYMENT = "payment"
+        const val KIND_LOG = "log"
+
+        @Volatile
+        private var instance: Db? = null
+
+        fun get(ctx: Context): Db =
+            instance ?: synchronized(this) { instance ?: Db(ctx.applicationContext).also { instance = it } }
+
+        /** 쓰기가 일어날 때마다 올라가는 번호 */
+        val changes = MutableStateFlow(0L)
+
+        private fun touched() {
+            changes.update { it + 1 }
+        }
+
+        /** 화면이 DB를 다시 읽게 한다 (오류 뒤 "다시 시도") */
+        fun refresh() = touched()
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE raw_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                received_at INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                pkg TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                src TEXT,
+                hash TEXT NOT NULL,
+                extras TEXT NOT NULL,
+                record_json TEXT,
+                keep_body INTEGER NOT NULL DEFAULT 1
+            )""",
+        )
+        db.execSQL("CREATE INDEX raw_log_time ON raw_log(received_at)")
+        db.execSQL("CREATE INDEX raw_log_hash ON raw_log(hash)")
+        db.execSQL(
+            """CREATE TABLE records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                received_at INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                src TEXT NOT NULL,
+                type TEXT NOT NULL,
+                json TEXT NOT NULL,
+                uploaded INTEGER NOT NULL DEFAULT 0
+            )""",
+        )
+        db.execSQL("CREATE INDEX records_day ON records(day)")
+        db.execSQL(
+            """CREATE TABLE targets (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                label TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                src TEXT NOT NULL DEFAULT '',
+                position INTEGER NOT NULL DEFAULT 0
+            )""",
+        )
+        // 다시 올려야 하는 날짜 (종류별)
+        db.execSQL("CREATE TABLE dirty_days (kind TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (kind, day))")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    override fun onOpen(db: SQLiteDatabase) {
+        // 기본 수집 대상 채우기. 이미 있는 줄(사용자가 켜고 끈 값)은 건드리지 않는다
+        if (db.isReadOnly) return
+        DefaultTargets.all.forEachIndexed { i, t ->
+            db.insertWithOnConflict("targets", null, targetValues(t, i), SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    private fun targetValues(t: Target, position: Int) = ContentValues().apply {
+        put("id", t.id)
+        put("kind", t.kind.name)
+        put("key", t.key)
+        put("label", t.label)
+        put("enabled", if (t.enabled) 1 else 0)
+        put("src", t.src)
+        put("position", position)
+    }
+
+    private inline fun <T> query(sql: String, vararg args: String, read: (Cursor) -> T): List<T> =
+        readableDatabase.rawQuery(sql, args).use { c ->
+            val out = ArrayList<T>(c.count)
+            while (c.moveToNext()) out += read(c)
+            out
+        }
+
+    private fun count(sql: String, vararg args: String): Int =
+        readableDatabase.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    // ---------- 수집 대상 ----------
+
+    fun targets(): List<Target> = query("SELECT kind, key, label, enabled, src FROM targets ORDER BY position, label") { c ->
+        Target(TargetKind.valueOf(c.getString(0)), c.getString(1), c.getString(2), c.getInt(3) == 1, c.getString(4))
+    }
+
+    fun setTargetEnabled(id: String, enabled: Boolean) {
+        writableDatabase.update("targets", ContentValues().apply { put("enabled", if (enabled) 1 else 0) }, "id = ?", arrayOf(id))
+        touched()
+    }
+
+    /** 수집 대상 추가. 이미 있으면 켜기만 한다 */
+    fun addTarget(t: Target) {
+        val db = writableDatabase
+        val position = count("SELECT COALESCE(MAX(position), 0) + 1 FROM targets")
+        val inserted = db.insertWithOnConflict("targets", null, targetValues(t, position), SQLiteDatabase.CONFLICT_IGNORE)
+        if (inserted == -1L) setTargetEnabled(t.id, true) else touched()
+    }
+
+    // ---------- 원본 로그 ----------
+
+    /** 같은 내용의 알림이 since 이후에 몇 번 들어왔는지 (알림이 다시 올라올 때 중복 제거) */
+    fun recentLogCount(hash: String, since: Long): Int =
+        count("SELECT COUNT(*) FROM raw_log WHERE hash = ? AND received_at >= ?", hash, since.toString())
+
+    fun insertLog(
+        receivedAt: Long,
+        day: String,
+        pkg: String,
+        title: String,
+        body: String,
+        verdict: Verdict,
+        reason: String,
+        src: String?,
+        hash: String,
+        extras: String,
+        recordJson: String?,
+        keepBody: Boolean,
+    ): Long {
+        val id = writableDatabase.insert(
+            "raw_log", null,
+            ContentValues().apply {
+                put("received_at", receivedAt)
+                put("day", day)
+                put("pkg", pkg)
+                put("title", title)
+                put("body", body)
+                put("verdict", verdict.name)
+                put("reason", reason)
+                put("src", src)
+                put("hash", hash)
+                put("extras", extras)
+                put("record_json", recordJson)
+                put("keep_body", if (keepBody) 1 else 0)
+            },
+        )
+        touched()
+        return id
+    }
+
+    private fun readLog(c: Cursor) = LogRow(
+        id = c.getLong(0),
+        receivedAt = c.getLong(1),
+        pkg = c.getString(2),
+        title = c.getString(3),
+        body = c.getString(4),
+        verdict = Verdict.valueOf(c.getString(5)),
+        reason = c.getString(6),
+        src = c.getString(7),
+        extras = c.getString(8),
+        recordJson = c.getString(9),
+    )
+
+    private val logColumns = "id, received_at, pkg, title, body, verdict, reason, src, extras, record_json"
+
+    /** 최근 로그 (판정으로 거르기, null이면 전체) */
+    fun logs(verdict: Verdict?, limit: Int = 300): List<LogRow> =
+        if (verdict == null) query("SELECT $logColumns FROM raw_log ORDER BY received_at DESC, id DESC LIMIT $limit", read = ::readLog)
+        else query("SELECT $logColumns FROM raw_log WHERE verdict = ? ORDER BY received_at DESC, id DESC LIMIT $limit", verdict.name, read = ::readLog)
+
+    /** Drive log/에 올릴 그날의 로그: 기록되지 않은 알림 중 본문을 남긴 것만 (메신저 개인 대화 제외) */
+    fun logsForUpload(day: String): List<LogRow> =
+        query("SELECT $logColumns FROM raw_log WHERE day = ? AND verdict != 'SAVE' AND keep_body = 1 ORDER BY received_at, id", day, read = ::readLog)
+
+    /** 목록에 없는 카카오톡 발신자 중 결제 알림처럼 보인 것 */
+    fun candidates(since: Long): List<Candidate> = query(
+        """SELECT title, COUNT(*) FROM raw_log
+           WHERE verdict = 'CANDIDATE' AND keep_body = 0 AND received_at >= ?
+           GROUP BY title ORDER BY COUNT(*) DESC LIMIT 20""",
+        since.toString(),
+    ) { c -> Candidate(c.getString(0), c.getInt(1)) }
+
+    /** 오래된 로그 지우기 (보관 기간 지난 것) */
+    fun pruneLogs(before: Long) {
+        writableDatabase.delete("raw_log", "received_at < ?", arrayOf(before.toString()))
+    }
+
+    // ---------- 결제 기록 ----------
+
+    fun insertRecord(receivedAt: Long, day: String, record: PaymentRecord): Long {
+        val id = writableDatabase.insert(
+            "records", null,
+            ContentValues().apply {
+                put("received_at", receivedAt)
+                put("day", day)
+                put("src", record.src)
+                put("type", record.type)
+                put("json", Jsonl.encode(record))
+            },
+        )
+        markDirty(KIND_PAYMENT, day)
+        touched()
+        return id
+    }
+
+    /** 그날(알림을 받은 날) 기록, 최근 것부터 */
+    fun records(day: String): List<RecordRow> =
+        query("SELECT id, received_at, day, json, uploaded FROM records WHERE day = ? ORDER BY received_at DESC, id DESC", day) { c ->
+            RecordRow(c.getLong(0), c.getLong(1), c.getString(2), Jsonl.decode(c.getString(3)), c.getInt(4) == 1)
+        }
+
+    /** Drive 파일에 쓸 그날의 jsonl 줄들 (받은 순서) */
+    fun recordLines(day: String): List<String> =
+        query("SELECT json FROM records WHERE day = ? ORDER BY received_at, id", day) { c -> c.getString(0) }
+
+    fun markUploaded(day: String) {
+        writableDatabase.update("records", ContentValues().apply { put("uploaded", 1) }, "day = ?", arrayOf(day))
+        touched()
+    }
+
+    /** 아직 올리지 않은 기록 수 */
+    fun pendingCount(): Int = count("SELECT COUNT(*) FROM records WHERE uploaded = 0")
+
+    /** 그날 종류별 건수 */
+    fun countsByType(day: String): Map<String, Int> =
+        query("SELECT type, COUNT(*) FROM records WHERE day = ? GROUP BY type", day) { c -> c.getString(0) to c.getInt(1) }.toMap()
+
+    /** 출처별 최근 건수 (수집 대상 화면) */
+    fun countsBySrc(since: Long): Map<String, Int> =
+        query("SELECT src, COUNT(*) FROM records WHERE received_at >= ? GROUP BY src", since.toString()) { c -> c.getString(0) to c.getInt(1) }.toMap()
+
+    // ---------- 다시 올릴 날짜 ----------
+
+    fun markDirty(kind: String, day: String) {
+        writableDatabase.insertWithOnConflict(
+            "dirty_days", null,
+            ContentValues().apply {
+                put("kind", kind)
+                put("day", day)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE,
+        )
+    }
+
+    fun dirtyDays(kind: String): List<String> =
+        query("SELECT day FROM dirty_days WHERE kind = ? ORDER BY day", kind) { c -> c.getString(0) }
+
+    fun clearDirty(kind: String, day: String) {
+        writableDatabase.delete("dirty_days", "kind = ? AND day = ?", arrayOf(kind, day))
+    }
+}
