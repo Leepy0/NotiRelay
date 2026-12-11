@@ -7,6 +7,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import io.github.leepy0.notirelay.core.DefaultTargets
 import io.github.leepy0.notirelay.core.Jsonl
+import io.github.leepy0.notirelay.core.OrderJsonl
+import io.github.leepy0.notirelay.core.OrderRecord
 import io.github.leepy0.notirelay.core.PaymentRecord
 import io.github.leepy0.notirelay.core.Target
 import io.github.leepy0.notirelay.core.TargetKind
@@ -39,6 +41,15 @@ data class RecordRow(
     val uploaded: Boolean,
 )
 
+/** 주문 메일에서 읽은 품목 한 줄 */
+data class OrderRow(
+    val id: Long,
+    /** 메일을 보낸 시각 */
+    val sentAt: Long,
+    val record: OrderRecord,
+    val uploaded: Boolean,
+)
+
 /** 목록에 없지만 결제 알림처럼 보이는 카카오톡 발신자 */
 data class Candidate(val sender: String, val count: Int)
 
@@ -46,11 +57,12 @@ data class Candidate(val sender: String, val count: Int)
  * 폰 안의 저장소 (SQLite). 폰의 DB가 기준이고 Drive 파일은 여기서 다시 만들어 덮어쓴다.
  * 쓰기가 일어나면 changes 값이 올라가고, 화면은 그 값을 보고 다시 읽는다
  */
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 2) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 3) {
 
     companion object {
         const val KIND_PAYMENT = "payment"
         const val KIND_LOG = "log"
+        const val KIND_ORDER = "order"
 
         @Volatile
         private var instance: Db? = null
@@ -115,6 +127,32 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         // 다시 올려야 하는 날짜 (종류별)
         db.execSQL("CREATE TABLE dirty_days (kind TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (kind, day))")
         createKv(db)
+        createMail(db)
+    }
+
+    /** 주문 메일: 이미 읽은 메일 목록과 거기서 뽑은 주문 품목 */
+    private fun createMail(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS mail_seen (
+                message_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                src TEXT NOT NULL,
+                items INTEGER NOT NULL
+            )""",
+        )
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                src TEXT NOT NULL,
+                json TEXT NOT NULL,
+                uploaded INTEGER NOT NULL DEFAULT 0
+            )""",
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS orders_day ON orders(day)")
     }
 
     /** 작은 값 보관 (Drive 폴더·파일 id 등) */
@@ -125,6 +163,8 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // 2: Drive 업로드용 kv 표 추가
         if (oldVersion < 2) createKv(db)
+        // 3: 주문 메일 표 추가
+        if (oldVersion < 3) createMail(db)
     }
 
     override fun onOpen(db: SQLiteDatabase) {
@@ -284,15 +324,19 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
      * 그날 파일을 올린 뒤 부른다. 올린 줄(id가 maxId 이하)만 올림 표시를 하고,
      * 올리는 사이에 새 기록이 들어오지 않았을 때만 "다시 올릴 날짜"에서 뺀다
      */
-    fun finishRecordUpload(day: String, maxId: Long) {
+    fun finishRecordUpload(day: String, maxId: Long) = finishUpload("records", KIND_PAYMENT, day, maxId)
+
+    fun finishOrderUpload(day: String, maxId: Long) = finishUpload("orders", KIND_ORDER, day, maxId)
+
+    private fun finishUpload(table: String, kind: String, day: String, maxId: Long) {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.update("records", ContentValues().apply { put("uploaded", 1) }, "day = ? AND id <= ?", arrayOf(day, maxId.toString()))
-            val left = db.rawQuery("SELECT COUNT(*) FROM records WHERE day = ? AND uploaded = 0", arrayOf(day)).use { c ->
+            db.update(table, ContentValues().apply { put("uploaded", 1) }, "day = ? AND id <= ?", arrayOf(day, maxId.toString()))
+            val left = db.rawQuery("SELECT COUNT(*) FROM $table WHERE day = ? AND uploaded = 0", arrayOf(day)).use { c ->
                 if (c.moveToFirst()) c.getInt(0) else 0
             }
-            if (left == 0) db.delete("dirty_days", "kind = ? AND day = ?", arrayOf(KIND_PAYMENT, day))
+            if (left == 0) db.delete("dirty_days", "kind = ? AND day = ?", arrayOf(kind, day))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -326,6 +370,75 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
     /** 출처별 최근 건수 (수집 대상 화면) */
     fun countsBySrc(since: Long): Map<String, Int> =
         query("SELECT src, COUNT(*) FROM records WHERE received_at >= ? GROUP BY src", since.toString()) { c -> c.getString(0) to c.getInt(1) }.toMap()
+
+    // ---------- 주문 메일 ----------
+
+    /** 이미 읽은 메일인지 (Message-ID 기준) */
+    fun mailSeen(messageId: String): Boolean = count("SELECT COUNT(*) FROM mail_seen WHERE message_id = ?", messageId) > 0
+
+    /**
+     * 메일 한 통의 결과를 저장한다. items가 비어 있으면 주문 메일인데 품목을 읽지 못한 것 (형식이 바뀜).
+     * 품목의 날짜는 주문 시각(at)의 날짜를 쓴다
+     */
+    fun insertMail(messageId: String, provider: String, sentAt: Long, src: String, items: List<OrderRecord>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val added = db.insertWithOnConflict(
+                "mail_seen", null,
+                ContentValues().apply {
+                    put("message_id", messageId)
+                    put("provider", provider)
+                    put("at", sentAt)
+                    put("src", src)
+                    put("items", items.size)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+            if (added != -1L) {
+                for (item in items) {
+                    val day = item.at.take(10)
+                    db.insert(
+                        "orders", null,
+                        ContentValues().apply {
+                            put("message_id", messageId)
+                            put("at", sentAt)
+                            put("day", day)
+                            put("src", item.src)
+                            put("json", OrderJsonl.encode(item))
+                        },
+                    )
+                    db.insertWithOnConflict(
+                        "dirty_days", null,
+                        ContentValues().apply {
+                            put("kind", KIND_ORDER)
+                            put("day", day)
+                        },
+                        SQLiteDatabase.CONFLICT_IGNORE,
+                    )
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        touched()
+    }
+
+    /** 그날 주문 품목, 최근 것부터 */
+    fun orders(day: String): List<OrderRow> =
+        query("SELECT id, at, json, uploaded FROM orders WHERE day = ? ORDER BY at DESC, id", day) { c ->
+            OrderRow(c.getLong(0), c.getLong(1), OrderJsonl.decode(c.getString(2)), c.getInt(3) == 1)
+        }
+
+    /** Drive 파일에 쓸 그날의 주문 품목 줄들. 첫 값은 줄의 id */
+    fun orderLines(day: String): List<Pair<Long, String>> =
+        query("SELECT id, json FROM orders WHERE day = ? ORDER BY at, id", day) { c -> c.getLong(0) to c.getString(1) }
+
+    /** 읽은 주문 메일 수와 그중 품목을 읽지 못한 메일 수 (주문 메일이 아니라서 건너뛴 것은 세지 않는다) */
+    fun mailCounts(): Pair<Int, Int> =
+        count("SELECT COUNT(*) FROM mail_seen WHERE src != 'skip'") to
+            count("SELECT COUNT(*) FROM mail_seen WHERE src != 'skip' AND items = 0")
 
     // ---------- 다시 올릴 날짜 ----------
 

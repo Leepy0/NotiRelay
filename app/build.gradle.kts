@@ -57,6 +57,13 @@ android {
 
     // 사이드로드 전용: Play 정책성 lint(REQUEST_INSTALL_PACKAGES 등)로 release 빌드가 막히지 않도록
     lint { checkReleaseBuilds = false }
+
+    // 메일 라이브러리 두 개가 같은 이름의 안내 파일을 담고 있어 하나로 합칠 수 없다: APK에는 넣지 않는다
+    packaging {
+        resources {
+            excludes += setOf("META-INF/NOTICE.md", "META-INF/LICENSE.md")
+        }
+    }
 }
 
 kotlin {
@@ -86,6 +93,10 @@ dependencies {
     implementation(libs.play.services.auth)
     implementation(libs.work.runtime.ktx)
     implementation(libs.okhttp)
+
+    // 주문 메일 읽기 (IMAP)
+    implementation(libs.android.mail)
+    implementation(libs.android.activation)
 
     testImplementation(libs.junit)
 }

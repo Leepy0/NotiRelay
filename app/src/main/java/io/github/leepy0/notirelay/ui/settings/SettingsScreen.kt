@@ -76,6 +76,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
             PermissionSection()
+            MailSection()
             TargetSection()
 
             SectionHeader("앱")

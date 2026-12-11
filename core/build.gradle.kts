@@ -17,5 +17,7 @@ kotlin {
 
 dependencies {
     api(libs.kotlinx.serialization.json)
+    // 주문 메일의 HTML 표를 읽는다
+    implementation(libs.jsoup)
     testImplementation(libs.junit)
 }

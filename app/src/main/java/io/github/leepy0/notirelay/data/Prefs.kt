@@ -27,6 +27,10 @@ data class AppState(
     val lastUploadTriedAt: Long = 0,
     /** 마지막 업로드의 오류 (없으면 빈 값) */
     val lastUploadError: String = "",
+    /** 주문 메일을 마지막으로 확인한 시각 */
+    val mailCheckedAt: Long = 0,
+    /** 마지막 메일 확인의 오류 (없으면 빈 값) */
+    val mailError: String = "",
 )
 
 /** SharedPreferences에 JSON 한 덩어리로 저장하고, 화면은 flow로 구독한다 */

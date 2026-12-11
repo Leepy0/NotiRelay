@@ -141,6 +141,16 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenRecords: () -> Unit) {
                         },
                         ok = prefs.driveLinked && (progress != null || prefs.lastUploadError.isEmpty()),
                     )
+                    // 주문 메일은 메일함을 연결해 한 번이라도 확인한 뒤부터 보여 준다
+                    if (prefs.mailCheckedAt > 0) {
+                        RowDivider()
+                        StatusRow(
+                            icon = R.drawable.ic_mail,
+                            title = "주문 메일",
+                            value = if (prefs.mailError.isEmpty()) "마지막 확인 ${ago(prefs.mailCheckedAt)}" else "확인 실패 · 설정에서 이유를 볼 수 있습니다",
+                            ok = prefs.mailError.isEmpty(),
+                        )
+                    }
                 }
 
                 Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

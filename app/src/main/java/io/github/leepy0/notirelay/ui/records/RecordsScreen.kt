@@ -42,6 +42,7 @@ import io.github.leepy0.notirelay.R
 import io.github.leepy0.notirelay.core.RecordType
 import io.github.leepy0.notirelay.core.Times
 import io.github.leepy0.notirelay.data.Db
+import io.github.leepy0.notirelay.data.OrderRow
 import io.github.leepy0.notirelay.data.RecordRow
 import io.github.leepy0.notirelay.ui.TabScaffold
 import io.github.leepy0.notirelay.ui.clockOf
@@ -61,7 +62,17 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 
-private data class RecordsData(val rows: List<RecordRow>, val labels: Map<String, String>)
+private data class RecordsData(
+    val rows: List<RecordRow>,
+    /** 주문 메일에서 읽은 그날의 품목 */
+    val orders: List<OrderRow>,
+    val labels: Map<String, String>,
+)
+
+/** 필터 값: 주문 품목만 보기 */
+private const val ORDERS = "order"
+
+private val ORDER_SOURCES = mapOf("coupang" to "쿠팡", "ssg" to "SSG.COM", "naverpay" to "네이버페이")
 
 /** 종류 필터 (null은 전체) */
 private val FILTERS: List<Pair<String?, String>> = listOf(
@@ -70,6 +81,7 @@ private val FILTERS: List<Pair<String?, String>> = listOf(
     RecordType.CANCEL to "취소",
     RecordType.AUTOPAY to "자동결제",
     RecordType.UNKNOWN to "unknown",
+    ORDERS to "주문 품목",
 )
 
 /** 기록: 날짜별로 저장된 결제 기록을 본다. 날짜는 알림을 받은 날(Drive 파일 날짜와 같다) */
@@ -82,7 +94,7 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
     var pickDate by remember { mutableStateOf(false) }
 
-    val state = dbState(dayText) { db: Db -> RecordsData(db.records(dayText), sourceLabels(db.targets())) }
+    val state = dbState(dayText) { db: Db -> RecordsData(db.records(dayText), db.orders(dayText), sourceLabels(db.targets())) }
 
     TabScaffold("기록", onOpenSettings) { inner ->
         Column(Modifier.fillMaxSize().padding(inner)) {
@@ -113,19 +125,20 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                     modifier = Modifier.padding(16.dp),
                 )
                 is UiState.Content -> {
-                    val rows = s.data.rows.filter { filter == null || it.record.type == filter }
+                    val rows = if (filter == ORDERS) emptyList() else s.data.rows.filter { filter == null || it.record.type == filter }
+                    val orders = if (filter == null || filter == ORDERS) s.data.orders else emptyList()
                     when {
-                        s.data.rows.isEmpty() -> EmptyState(
+                        s.data.rows.isEmpty() && s.data.orders.isEmpty() -> EmptyState(
                             icon = R.drawable.ic_receipt,
                             title = "이 날 받은 결제 알림이 없습니다",
                             body = "결제 알림이 오면 받은 날짜에 기록됩니다. 다른 날짜는 위의 화살표나 날짜를 눌러 볼 수 있습니다.",
                             actionLabel = if (day == today) null else "오늘로 가기",
                             onAction = { dayText = today.toString() },
                         )
-                        rows.isEmpty() -> EmptyState(
+                        rows.isEmpty() && orders.isEmpty() -> EmptyState(
                             icon = R.drawable.ic_receipt,
                             title = "이 종류의 기록이 없습니다",
-                            body = "이 날 기록은 모두 ${s.data.rows.size}건입니다.",
+                            body = "이 날 기록은 결제 ${s.data.rows.size}건, 주문 품목 ${s.data.orders.size}건입니다.",
                             actionLabel = "전체 보기",
                             onAction = { filter = null },
                         )
@@ -133,17 +146,18 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            item(key = "summary") {
-                                val waiting = rows.count { !it.uploaded }
-                                Text(
-                                    if (waiting > 0) "${rows.size}건 · 올리지 않은 기록 ${waiting}건" else "${rows.size}건",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
+                            if (rows.isNotEmpty()) {
+                                item(key = "summary") {
+                                    val waiting = rows.count { !it.uploaded }
+                                    ListCaption(if (waiting > 0) "결제 ${rows.size}건 · 올리지 않은 기록 ${waiting}건" else "결제 ${rows.size}건")
+                                }
+                                items(rows, key = { "r${it.id}" }) { row ->
+                                    RecordItem(row, s.data.labels[row.record.src] ?: row.record.src)
+                                }
                             }
-                            items(rows, key = { it.id }) { row ->
-                                RecordItem(row, s.data.labels[row.record.src] ?: row.record.src)
+                            if (orders.isNotEmpty()) {
+                                item(key = "orders") { ListCaption("주문 품목 ${orders.size}건 · 주문 메일에서 읽음") }
+                                items(orders, key = { "o${it.id}" }) { row -> OrderItem(row) }
                             }
                         }
                     }
@@ -172,6 +186,62 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { pickDate = false }) { Text("취소") } },
         ) { DatePicker(state = picker) }
+    }
+}
+
+@Composable
+private fun ListCaption(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp),
+    )
+}
+
+/** 주문 메일에서 읽은 품목 한 줄 */
+@Composable
+private fun OrderItem(row: OrderRow) {
+    val r = row.record
+    val scheme = MaterialTheme.colorScheme
+    val sub = listOfNotNull(
+        ORDER_SOURCES[r.src] ?: r.src,
+        r.qty?.let { "수량 $it" },
+        r.seller ?: r.merchant,
+        r.payMethod,
+    ).joinToString(" · ")
+    SectionCard {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            AppIcon(R.drawable.ic_mail, tint = scheme.onSurfaceVariant)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    r.item ?: r.merchant ?: "상품명 없음",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(sub, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val amount = r.amount
+                val total = r.orderTotal
+                Text(
+                    when {
+                        amount != null -> won(amount)
+                        total != null -> "주문 ${won(total)}"
+                        else -> "금액 없음"
+                    },
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(clockOf(r.at, row.sentAt), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+        }
     }
 }
 

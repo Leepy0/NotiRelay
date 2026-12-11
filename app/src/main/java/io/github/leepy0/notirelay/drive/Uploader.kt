@@ -41,11 +41,13 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
 /**
  * Drive 업로드. 폰의 DB가 기준이고, 바뀐 날짜의 파일을 통째로 다시 만들어 덮어쓴다.
  *   NotiRelay/raw/payment/YYYY-MM/YYYY-MM-DD.jsonl  결제 기록
+ *   NotiRelay/raw/order/YYYY-MM/YYYY-MM-DD.jsonl    주문 메일에서 읽은 품목
  *   NotiRelay/log/YYYY-MM/YYYY-MM-DD.jsonl          기록되지 않은 금액 알림 (후보 로그)
  *   NotiRelay/meta/sync_log.jsonl                   업로드 이력
  */
 object Uploader {
     const val ROOT = "NotiRelay"
+    private val KINDS = listOf(Db.KIND_PAYMENT, Db.KIND_ORDER, Db.KIND_LOG)
 
     /** 진행 상태. null이면 쉬는 중 */
     data class Progress(val done: Int, val total: Int)
@@ -97,10 +99,10 @@ object Uploader {
         withContext(Dispatchers.IO) {
             val db = Db.get(ctx)
             // 올릴 것이 없으면 네트워크를 쓰지 않고 끝낸다
-            if (db.dirtyDays(Db.KIND_PAYMENT).isEmpty() && db.dirtyDays(Db.KIND_LOG).isEmpty()) return@withContext
+            if (db.dirtyCount() == 0) return@withContext
 
             val errors = mutableListOf<String>()
-            val uploaded = linkedMapOf(Db.KIND_PAYMENT to 0, Db.KIND_LOG to 0)
+            val uploaded = linkedMapOf(Db.KIND_PAYMENT to 0, Db.KIND_ORDER to 0, Db.KIND_LOG to 0)
             var files = 0
             try {
                 val token = DriveAuth.token(ctx)
@@ -111,14 +113,17 @@ object Uploader {
                     // 올리는 사이에 들어온 기록까지 올리도록 몇 번 더 돈다
                     var pass = 0
                     while (pass++ < 3 && errors.isEmpty()) {
-                        val todo = db.dirtyDays(Db.KIND_PAYMENT).map { Db.KIND_PAYMENT to it } +
-                            db.dirtyDays(Db.KIND_LOG).map { Db.KIND_LOG to it }
+                        val todo = KINDS.flatMap { kind -> db.dirtyDays(kind).map { kind to it } }
                         if (todo.isEmpty()) break
                         for ((i, item) in todo.withIndex()) {
                             val (kind, day) = item
                             progress.value = Progress(i, todo.size)
                             try {
-                                val n = if (kind == Db.KIND_PAYMENT) uploadPayments(drive, db, day) else uploadLogs(drive, db, day)
+                                val n = when (kind) {
+                                    Db.KIND_PAYMENT -> uploadPayments(drive, db, day)
+                                    Db.KIND_ORDER -> uploadOrders(drive, db, day)
+                                    else -> uploadLogs(drive, db, day)
+                                }
                                 uploaded[kind] = (uploaded[kind] ?: 0) + n
                                 files++
                             } catch (e: CancellationException) {
@@ -171,6 +176,19 @@ object Uploader {
         val body = lines.joinToString("") { it.second + "\n" }.toByteArray()
         putDayFile(drive, db, listOf(ROOT, "raw", "payment", day.substring(0, 7)), "file:payment:$day", day, body)
         db.finishRecordUpload(day, lines.maxOf { it.first })
+        return lines.size
+    }
+
+    /** 그날 주문 품목 파일 (주문 메일에서 읽은 것) */
+    private suspend fun uploadOrders(drive: Drive, db: Db, day: String): Int {
+        val lines = db.orderLines(day)
+        if (lines.isEmpty()) {
+            db.clearDirty(Db.KIND_ORDER, day)
+            return 0
+        }
+        val body = lines.joinToString("") { it.second + "\n" }.toByteArray()
+        putDayFile(drive, db, listOf(ROOT, "raw", "order", day.substring(0, 7)), "file:order:$day", day, body)
+        db.finishOrderUpload(day, lines.maxOf { it.first })
         return lines.size
     }
 
