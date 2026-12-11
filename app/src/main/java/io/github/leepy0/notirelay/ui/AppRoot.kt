@@ -26,11 +26,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.leepy0.notirelay.R
+import io.github.leepy0.notirelay.data.Prefs
 import io.github.leepy0.notirelay.ui.components.AppIcon
 import io.github.leepy0.notirelay.ui.home.HomeScreen
+import io.github.leepy0.notirelay.ui.onboarding.OnboardingScreen
 import io.github.leepy0.notirelay.ui.rawlog.RawLogScreen
 import io.github.leepy0.notirelay.ui.records.RecordsScreen
 import io.github.leepy0.notirelay.ui.settings.SettingsScreen
@@ -44,6 +48,14 @@ enum class Tab(val label: String, @DrawableRes val icon: Int) {
 
 @Composable
 fun AppRoot(openSettings: Boolean, onOpenSettingsHandled: () -> Unit) {
+    val ctx = LocalContext.current.applicationContext
+    val prefs by Prefs.flow(ctx).collectAsStateWithLifecycle()
+    // 첫 실행이면 안내부터 보여 준다
+    if (!prefs.onboarded) {
+        OnboardingScreen(onDone = { Prefs.update(ctx) { it.copy(onboarded = true) } })
+        return
+    }
+
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var settings by rememberSaveable { mutableStateOf(false) }
 

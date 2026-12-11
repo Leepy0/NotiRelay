@@ -31,6 +31,8 @@ data class AppState(
     val mailCheckedAt: Long = 0,
     /** 마지막 메일 확인의 오류 (없으면 빈 값) */
     val mailError: String = "",
+    /** 첫 실행 안내를 끝냈는지 */
+    val onboarded: Boolean = false,
 )
 
 /** SharedPreferences에 JSON 한 덩어리로 저장하고, 화면은 flow로 구독한다 */
