@@ -80,6 +80,12 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.coroutines.play.services)
+
+    // Drive 업로드: Google 로그인(권한 허용), 예약 작업, HTTP
+    implementation(libs.play.services.auth)
+    implementation(libs.work.runtime.ktx)
+    implementation(libs.okhttp)
 
     testImplementation(libs.junit)
 }

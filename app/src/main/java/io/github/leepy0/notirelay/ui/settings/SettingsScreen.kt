@@ -55,6 +55,7 @@ import io.github.leepy0.notirelay.ui.components.SectionHeader
 import io.github.leepy0.notirelay.ui.components.StatusRow
 import io.github.leepy0.notirelay.ui.components.UiState
 import io.github.leepy0.notirelay.ui.components.dbState
+import io.github.leepy0.notirelay.ui.components.rememberDriveConnect
 import io.github.leepy0.notirelay.ui.components.rememberRefreshTick
 import io.github.leepy0.notirelay.update.ApkInstaller
 import io.github.leepy0.notirelay.update.Updater
@@ -94,6 +95,8 @@ private fun PermissionSection() {
     val tick = rememberRefreshTick()
     val access = remember(tick) { Access.notificationAccess(ctx) }
     val battery = remember(tick) { Access.batteryExempt(ctx) }
+    val prefs by Prefs.flow(ctx).collectAsStateWithLifecycle()
+    val drive = rememberDriveConnect()
 
     SectionHeader("계정과 권한")
     SectionCard {
@@ -126,11 +129,36 @@ private fun PermissionSection() {
             )
         }
         RowDivider()
-        StatusRow(
-            icon = R.drawable.ic_cloud,
-            title = "Google Drive",
-            value = "다음 버전에서 연결합니다",
-            ok = null,
+        if (prefs.driveLinked) {
+            StatusRow(
+                icon = R.drawable.ic_cloud,
+                title = "Google Drive",
+                value = if (prefs.lastUploadAt > 0) "연결됨 · 마지막 업로드 ${ago(prefs.lastUploadAt)}" else "연결됨 · 아직 올린 기록이 없습니다",
+                ok = true,
+            )
+        } else {
+            StatusRow(
+                icon = R.drawable.ic_cloud,
+                title = "Google Drive",
+                value = if (drive.busy) "연결하는 중" else "연결 안 됨 · 기록이 폰에만 있습니다",
+                ok = if (drive.busy) null else false,
+                trailing = { TextButton(onClick = drive.start, enabled = !drive.busy) { Text("연결") } },
+            )
+        }
+        val driveError = drive.error
+        if (driveError != null) {
+            Text(
+                driveError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(start = 52.dp, end = 16.dp, bottom = 12.dp),
+            )
+        }
+        Text(
+            "내 드라이브의 NotiRelay 폴더에 날짜별 파일로 올립니다. 이 앱이 만든 파일만 읽고 쓸 수 있습니다.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 52.dp, end = 16.dp, bottom = 12.dp),
         )
     }
 }

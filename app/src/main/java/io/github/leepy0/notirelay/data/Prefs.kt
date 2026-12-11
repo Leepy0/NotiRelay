@@ -19,6 +19,14 @@ data class AppState(
     val lastRunVersion: Long = 0,
     /** 결제 알림(금액이 든 알림)을 마지막으로 받은 시각 */
     val lastReceivedAt: Long = 0,
+    /** Google Drive 연결을 마쳤는지 */
+    val driveLinked: Boolean = false,
+    /** 마지막으로 업로드에 성공한 시각 */
+    val lastUploadAt: Long = 0,
+    /** 마지막으로 업로드를 시도한 시각 */
+    val lastUploadTriedAt: Long = 0,
+    /** 마지막 업로드의 오류 (없으면 빈 값) */
+    val lastUploadError: String = "",
 )
 
 /** SharedPreferences에 JSON 한 덩어리로 저장하고, 화면은 flow로 구독한다 */

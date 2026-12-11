@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,6 +30,7 @@ import io.github.leepy0.notirelay.core.RecordType
 import io.github.leepy0.notirelay.core.Times
 import io.github.leepy0.notirelay.data.Db
 import io.github.leepy0.notirelay.data.Prefs
+import io.github.leepy0.notirelay.drive.Uploader
 import io.github.leepy0.notirelay.notif.RelayListenerService
 import io.github.leepy0.notirelay.system.Access
 import io.github.leepy0.notirelay.ui.TabScaffold
@@ -41,6 +44,7 @@ import io.github.leepy0.notirelay.ui.components.SectionHeader
 import io.github.leepy0.notirelay.ui.components.StatusRow
 import io.github.leepy0.notirelay.ui.components.UiState
 import io.github.leepy0.notirelay.ui.components.dbState
+import io.github.leepy0.notirelay.ui.components.rememberDriveConnect
 import io.github.leepy0.notirelay.ui.components.rememberRefreshTick
 import io.github.leepy0.notirelay.ui.theme.LocalExtraColors
 
@@ -50,81 +54,150 @@ private data class HomeData(
     val today: Map<String, Int>,
     /** 아직 Drive에 올리지 않은 기록 수 */
     val pending: Int,
+    /** 다시 올려야 하는 파일 수 (후보 로그 포함) */
+    val dirty: Int,
 )
 
 /**
- * 홈: 수집이 지금 돌아가고 있는지를 한눈에 보여 준다.
- * 항상 보이는 상태는 알림 접근, 마지막 수신 시각, 오늘 건수
+ * 홈: 수집과 업로드가 지금 돌아가고 있는지를 한눈에 보여 준다.
+ * 항상 보이는 상태는 알림 접근, Drive 연결, 마지막 수신·업로드 시각, 오늘 건수.
+ * 주요 행동은 화면 아래의 버튼 하나 (연결 전에는 "Google Drive 연결", 연결 뒤에는 "지금 올리기")
  */
 @Composable
 fun HomeScreen(onOpenSettings: () -> Unit, onOpenRecords: () -> Unit) {
     val ctx = LocalContext.current.applicationContext
     val prefs by Prefs.flow(ctx).collectAsStateWithLifecycle()
     val connected by RelayListenerService.connected.collectAsStateWithLifecycle()
+    val uploading by Uploader.progress.collectAsStateWithLifecycle()
+    val drive = rememberDriveConnect()
     val tick = rememberRefreshTick()
     val access = remember(tick) { Access.notificationAccess(ctx) }
     val today = remember(tick) { Times.atSeoul(System.currentTimeMillis()).toLocalDate().toString() }
-    val state = dbState(today) { db: Db -> HomeData(db.countsByType(today), db.pendingCount()) }
+    val state = dbState(today) { db: Db -> HomeData(db.countsByType(today), db.pendingCount(), db.dirtyCount()) }
+    val data = (state as? UiState.Content)?.data
 
     TabScaffold("NotiRelay", onOpenSettings) { inner ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(inner)
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
-        ) {
-            if (!access) {
-                ErrorCard(
-                    title = "알림 접근이 꺼져 있습니다",
-                    body = "결제 알림을 받을 수 없습니다. 설정에서 NotiRelay의 알림 접근을 켜 주세요. " +
-                        "스위치가 잠겨 있으면 앱 정보 화면 오른쪽 위 메뉴에서 \"제한된 설정 허용\"을 먼저 누릅니다.",
-                    actionLabel = "알림 접근 설정 열기",
-                    onAction = { Access.openNotificationAccess(ctx) },
-                    secondaryLabel = "앱 정보 열기",
-                    onSecondary = { Access.openAppInfo(ctx) },
-                )
-            }
-
-            SectionHeader("상태")
-            SectionCard {
-                StatusRow(
-                    icon = R.drawable.ic_bell,
-                    title = "알림 접근",
-                    value = when {
-                        !access -> "꺼짐"
-                        connected -> "켜짐 · 수신 중"
-                        else -> "켜짐 · 연결을 기다리는 중"
-                    },
-                    ok = access,
-                )
-                RowDivider()
-                StatusRow(
-                    icon = R.drawable.ic_cloud,
-                    title = "Google Drive",
-                    value = "다음 버전에서 연결합니다. 기록은 폰에 모아 둡니다",
-                    ok = null,
-                )
-            }
-
-            when (val s = state) {
-                UiState.Loading -> LoadingState(Modifier.heightIn(min = 160.dp))
-                is UiState.Error -> {
-                    SectionHeader("오늘 기록")
+        Column(Modifier.fillMaxSize().padding(inner)) {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+            ) {
+                if (!access) {
                     ErrorCard(
-                        title = "기록을 읽지 못했습니다",
-                        body = "폰 안의 저장소를 여는 중 문제가 생겼습니다 (${s.message}). 앱을 다시 열어 주세요.",
-                        actionLabel = "다시 시도",
-                        onAction = { Db.refresh() },
+                        title = "알림 접근이 꺼져 있습니다",
+                        body = "결제 알림을 받을 수 없습니다. 설정에서 NotiRelay의 알림 접근을 켜 주세요. " +
+                            "스위치가 잠겨 있으면 앱 정보 화면 오른쪽 위 메뉴에서 \"제한된 설정 허용\"을 먼저 누릅니다.",
+                        actionLabel = "알림 접근 설정 열기",
+                        onAction = { Access.openNotificationAccess(ctx) },
+                        secondaryLabel = "앱 정보 열기",
+                        onSecondary = { Access.openAppInfo(ctx) },
                     )
                 }
-                UiState.Empty -> Unit
-                is UiState.Content -> {
-                    Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Tile("마지막 수신", ago(prefs.lastReceivedAt))
-                        Tile("올리지 않은 기록", "${s.data.pending}건")
+                val driveError = drive.error
+                if (driveError != null) {
+                    ErrorCard(
+                        title = "Google Drive에 연결하지 못했습니다",
+                        body = driveError,
+                        actionLabel = "다시 연결",
+                        onAction = drive.start,
+                        modifier = Modifier.padding(top = if (access) 0.dp else 8.dp),
+                    )
+                } else if (prefs.driveLinked && prefs.lastUploadError.isNotEmpty() && uploading == null) {
+                    ErrorCard(
+                        title = "업로드에 실패했습니다",
+                        body = prefs.lastUploadError + "\n기록은 폰에 남아 있고 15분마다 다시 시도합니다 (마지막 시도 ${ago(prefs.lastUploadTriedAt)}).",
+                        actionLabel = "다시 올리기",
+                        onAction = { Uploader.runInApp(ctx) },
+                        modifier = Modifier.padding(top = if (access) 0.dp else 8.dp),
+                    )
+                }
+
+                SectionHeader("상태")
+                SectionCard {
+                    StatusRow(
+                        icon = R.drawable.ic_bell,
+                        title = "알림 접근",
+                        value = when {
+                            !access -> "꺼짐"
+                            connected -> "켜짐 · 수신 중"
+                            else -> "켜짐 · 연결을 기다리는 중"
+                        },
+                        ok = access,
+                    )
+                    RowDivider()
+                    val progress = uploading
+                    StatusRow(
+                        icon = R.drawable.ic_cloud,
+                        title = "Google Drive",
+                        value = when {
+                            !prefs.driveLinked -> "연결 안 됨 · 기록이 폰에만 있습니다"
+                            progress != null && progress.total > 0 -> "올리는 중 (${progress.done + 1}/${progress.total})"
+                            progress != null -> "올리는 중"
+                            prefs.lastUploadError.isNotEmpty() -> "업로드 실패 · 다시 시도 대기 중"
+                            data != null && data.pending > 0 -> "연결됨 · 올리지 않은 기록 ${data.pending}건"
+                            else -> "연결됨 · 모두 올렸습니다"
+                        },
+                        ok = prefs.driveLinked && (progress != null || prefs.lastUploadError.isEmpty()),
+                    )
+                }
+
+                Row(Modifier.padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Tile("마지막 수신", ago(prefs.lastReceivedAt))
+                    Tile("마지막 업로드", ago(prefs.lastUploadAt))
+                }
+
+                when (val s = state) {
+                    UiState.Loading -> LoadingState(Modifier.heightIn(min = 160.dp))
+                    is UiState.Error -> {
+                        SectionHeader("오늘 기록")
+                        ErrorCard(
+                            title = "기록을 읽지 못했습니다",
+                            body = "폰 안의 저장소를 여는 중 문제가 생겼습니다 (${s.message}). 앱을 다시 열어 주세요.",
+                            actionLabel = "다시 시도",
+                            onAction = { Db.refresh() },
+                        )
                     }
-                    TodayCard(s.data.today, received = prefs.lastReceivedAt > 0, onOpenRecords = onOpenRecords)
+                    UiState.Empty -> Unit
+                    is UiState.Content -> TodayCard(s.data.today, received = prefs.lastReceivedAt > 0, onOpenRecords = onOpenRecords)
+                }
+            }
+
+            // 주요 행동: 엄지가 닿는 화면 아래에 하나만 둔다
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp)) {
+                val progress = uploading
+                if (progress != null && progress.total > 0) {
+                    LinearProgressIndicator(
+                        progress = { progress.done.toFloat() / progress.total },
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    )
+                }
+                if (prefs.driveLinked) {
+                    Button(
+                        onClick = { Uploader.runInApp(ctx) },
+                        enabled = progress == null && (data?.dirty ?: 0) > 0,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    ) {
+                        AppIcon(R.drawable.ic_upload, size = 20.dp)
+                        Text(
+                            when {
+                                progress != null -> "올리는 중"
+                                (data?.dirty ?: 0) > 0 -> "지금 올리기"
+                                else -> "올릴 기록이 없습니다"
+                            },
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = drive.start,
+                        enabled = !drive.busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    ) {
+                        AppIcon(R.drawable.ic_cloud, size = 20.dp)
+                        Text(if (drive.busy) "연결하는 중" else "Google Drive 연결", modifier = Modifier.padding(start = 8.dp))
+                    }
                 }
             }
         }

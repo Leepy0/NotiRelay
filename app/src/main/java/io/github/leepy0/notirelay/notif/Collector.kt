@@ -9,6 +9,7 @@ import io.github.leepy0.notirelay.core.Times
 import io.github.leepy0.notirelay.core.Verdict
 import io.github.leepy0.notirelay.data.Db
 import io.github.leepy0.notirelay.data.Prefs
+import io.github.leepy0.notirelay.drive.Uploader
 import java.security.MessageDigest
 
 /** 알림 한 건을 판정하고, 원본 로그와 결제 기록으로 저장한다 */
@@ -39,7 +40,10 @@ object Collector {
                     verdict = Verdict.DROP, reason = "10분 안에 같은 내용 반복", src = decision.src,
                     hash = hash, extras = "", recordJson = null, keepBody = decision.keepBody,
                 )
-                if (decision.keepBody) db.markDirty(Db.KIND_LOG, day)
+                if (decision.keepBody) {
+                    db.markDirty(Db.KIND_LOG, day)
+                    upload(ctx)
+                }
             }
             return
         }
@@ -61,12 +65,19 @@ object Collector {
         )
         if (record != null) {
             db.insertRecord(n.postTime, day, record)
+            upload(ctx)
         } else if (decision.keepBody) {
             // 기록되지 않은 금액 알림은 Drive의 후보 로그로 올린다
             db.markDirty(Db.KIND_LOG, day)
+            upload(ctx)
         }
         db.pruneLogs(System.currentTimeMillis() - LOG_KEEP_MS)
         Prefs.update(ctx) { it.copy(lastReceivedAt = n.postTime) }
+    }
+
+    /** Drive가 연결되어 있으면 바로 올리기를 예약한다 */
+    private fun upload(ctx: Context) {
+        if (Prefs.get(ctx).driveLinked) runCatching { Uploader.now(ctx) }
     }
 
     private fun sha1(s: String): String =

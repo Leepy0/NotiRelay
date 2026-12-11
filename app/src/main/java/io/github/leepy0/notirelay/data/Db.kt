@@ -46,7 +46,7 @@ data class Candidate(val sender: String, val count: Int)
  * 폰 안의 저장소 (SQLite). 폰의 DB가 기준이고 Drive 파일은 여기서 다시 만들어 덮어쓴다.
  * 쓰기가 일어나면 changes 값이 올라가고, 화면은 그 값을 보고 다시 읽는다
  */
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 1) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 2) {
 
     companion object {
         const val KIND_PAYMENT = "payment"
@@ -114,9 +114,18 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         )
         // 다시 올려야 하는 날짜 (종류별)
         db.execSQL("CREATE TABLE dirty_days (kind TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (kind, day))")
+        createKv(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    /** 작은 값 보관 (Drive 폴더·파일 id 등) */
+    private fun createKv(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // 2: Drive 업로드용 kv 표 추가
+        if (oldVersion < 2) createKv(db)
+    }
 
     override fun onOpen(db: SQLiteDatabase) {
         // 기본 수집 대상 채우기. 이미 있는 줄(사용자가 켜고 끈 값)은 건드리지 않는다
@@ -267,13 +276,44 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
             RecordRow(c.getLong(0), c.getLong(1), c.getString(2), Jsonl.decode(c.getString(3)), c.getInt(4) == 1)
         }
 
-    /** Drive 파일에 쓸 그날의 jsonl 줄들 (받은 순서) */
-    fun recordLines(day: String): List<String> =
-        query("SELECT json FROM records WHERE day = ? ORDER BY received_at, id", day) { c -> c.getString(0) }
+    /** Drive 파일에 쓸 그날의 jsonl 줄들 (받은 순서). 첫 값은 줄의 id */
+    fun recordLines(day: String): List<Pair<Long, String>> =
+        query("SELECT id, json FROM records WHERE day = ? ORDER BY received_at, id", day) { c -> c.getLong(0) to c.getString(1) }
 
-    fun markUploaded(day: String) {
-        writableDatabase.update("records", ContentValues().apply { put("uploaded", 1) }, "day = ?", arrayOf(day))
+    /**
+     * 그날 파일을 올린 뒤 부른다. 올린 줄(id가 maxId 이하)만 올림 표시를 하고,
+     * 올리는 사이에 새 기록이 들어오지 않았을 때만 "다시 올릴 날짜"에서 뺀다
+     */
+    fun finishRecordUpload(day: String, maxId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.update("records", ContentValues().apply { put("uploaded", 1) }, "day = ? AND id <= ?", arrayOf(day, maxId.toString()))
+            val left = db.rawQuery("SELECT COUNT(*) FROM records WHERE day = ? AND uploaded = 0", arrayOf(day)).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+            if (left == 0) db.delete("dirty_days", "kind = ? AND day = ?", arrayOf(KIND_PAYMENT, day))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         touched()
+    }
+
+    /** 그날 후보 로그 파일을 올린 뒤 부른다. 올리는 사이에 새 로그가 들어왔으면 다시 올릴 날짜로 남긴다 */
+    fun finishLogUpload(day: String, maxId: Long) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val newer = db.rawQuery(
+                "SELECT COUNT(*) FROM raw_log WHERE day = ? AND verdict != 'SAVE' AND keep_body = 1 AND id > ?",
+                arrayOf(day, maxId.toString()),
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            if (newer == 0) db.delete("dirty_days", "kind = ? AND day = ?", arrayOf(KIND_LOG, day))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** 아직 올리지 않은 기록 수 */
@@ -303,7 +343,30 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
     fun dirtyDays(kind: String): List<String> =
         query("SELECT day FROM dirty_days WHERE kind = ? ORDER BY day", kind) { c -> c.getString(0) }
 
+    /** 다시 올려야 하는 파일 수 (결제 기록과 후보 로그 모두) */
+    fun dirtyCount(): Int = count("SELECT COUNT(*) FROM dirty_days")
+
     fun clearDirty(kind: String, day: String) {
         writableDatabase.delete("dirty_days", "kind = ? AND day = ?", arrayOf(kind, day))
+    }
+
+    // ---------- 작은 값 ----------
+
+    fun kv(key: String): String? =
+        readableDatabase.rawQuery("SELECT v FROM kv WHERE k = ?", arrayOf(key)).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+    fun setKv(key: String, value: String) {
+        writableDatabase.insertWithOnConflict(
+            "kv", null,
+            ContentValues().apply {
+                put("k", key)
+                put("v", value)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    fun deleteKvPrefix(prefix: String) {
+        writableDatabase.delete("kv", "k LIKE ?", arrayOf("$prefix%"))
     }
 }
