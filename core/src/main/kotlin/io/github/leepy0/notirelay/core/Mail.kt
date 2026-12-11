@@ -170,7 +170,8 @@ object MailParsers {
         }
     }
 
-    private val ORDER_ID = Regex("""주문\s*번호\s*:?\s*([0-9A-Za-z-]{8,})""")
+    /** "주문번호 │ 2025..." 처럼 사이에 구분 기호가 올 수 있다 */
+    private val ORDER_ID = Regex("""주문\s*번호[\s:|│]*([0-9A-Za-z-]{8,})""")
 
     /** 쿠팡: 상품 표의 열 = 상품명 / 쿠팡가 / 수량 / 구매금액 / 판매자 */
     private fun coupang(msg: MailMessage): List<OrderRecord> {
@@ -179,24 +180,30 @@ object MailParsers {
         val total = body.amountAfter("총 결제금액", "총 결제 금액")
         val orderId = body.lines.firstNotNullOfOrNull { ORDER_ID.find(it)?.groupValues?.get(1) }
 
-        val header = body.rows.indexOfFirst { r -> r.any { it.compact() == "상품명" } && r.any { it.compact() == "수량" } }
+        // 실제 메일의 표 제목 줄: 구매 상세내역 / 쿠팡가 / 수량 / 구매금액 / 판매자 (첫 칸이 상품명 자리)
+        val header = body.rows.indexOfFirst { r -> r.any { it.compact() == "수량" } && r.any { it.compact() == "구매금액" } }
+        // 결제수단 줄은 "총 결제금액" 바로 윗줄 (예: 쿠페이(계좌이체) / 은행 이름 | 금액)
+        val totalAt = body.rows.indexOfFirst { it.isNotEmpty() && it[0].compact().startsWith("총결제금액") }
+        val payMethod = body.rows.getOrNull(totalAt - 1)
+            ?.takeIf { r -> r.size >= 2 && Amounts.hasAmount(r.last()) && r[0].compact() !in setOf("상품가격", "배송비") }
+            ?.get(0)?.takeIf { it.isNotBlank() }
         if (header >= 0) {
             val h = body.rows[header].map { it.compact() }
-            val nameAt = h.indexOf("상품명")
             val qtyAt = h.indexOf("수량")
             val priceAt = h.indexOfFirst { it == "쿠팡가" || it == "판매가" || it == "가격" }
-            val amountAt = h.indexOfFirst { it == "구매금액" || it == "주문금액" }
+            val amountAt = h.indexOf("구매금액")
             val sellerAt = h.indexOf("판매자")
+            val nameAt = h.indexOfFirst { it == "상품명" || it == "구매상세내역" }.takeIf { it >= 0 } ?: 0
             val items = body.rows.drop(header + 1).mapNotNull { r ->
                 if (r.size != h.size) return@mapNotNull null
-                val qty = r[qtyAt].filter(Char::isDigit).toIntOrNull() ?: return@mapNotNull null
+                val qty = r[qtyAt].trim().toIntOrNull() ?: return@mapNotNull null
                 val name = r[nameAt].takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 OrderRecord(
                     src = "coupang", at = at, orderId = orderId, item = name, qty = qty,
                     unitPrice = r.getOrNull(priceAt)?.let(Amounts::first),
                     amount = r.getOrNull(amountAt)?.let(Amounts::first),
                     seller = r.getOrNull(sellerAt)?.takeIf { it.isNotBlank() },
-                    orderTotal = total,
+                    orderTotal = total, payMethod = payMethod,
                 )
             }
             if (items.isNotEmpty()) return items
@@ -226,20 +233,68 @@ object MailParsers {
         val orderId = body.lines.firstNotNullOfOrNull { ORDER_ID.find(it)?.groupValues?.get(1) }
 
         val out = ArrayList<OrderRecord>()
+        var seller: String? = null
         for ((i, line) in body.lines.withIndex()) {
             val qty = SSG_QTY.find(line) ?: continue
-            // 상품명이 같은 줄 앞쪽에 붙어 있으면 그것을, 아니면 바로 앞 줄을 쓴다
+            // 옵션은 수량과 같은 줄이거나 바로 윗줄에 있다
+            val optionLine = if (line.contains("옵션")) line else body.lines.getOrNull(i - 1)?.takeIf { it.startsWith("옵션") }.orEmpty()
+            // 상품명이 같은 줄 앞쪽에 붙어 있으면 그것을, 아니면 옵션·수량 줄 바로 위의 줄을 쓴다
             val head = line.substringBefore("옵션").substringBefore("수량").trim()
-            val name = head.ifEmpty {
-                body.lines.take(i).lastOrNull { !it.contains("수량") && !it.startsWith("옵션") }.orEmpty()
-            }
-            if (name.isEmpty()) continue
-            val option = SSG_OPTION.find(line)?.groupValues?.get(1)?.trim().orEmpty()
+            val nameAt = if (head.isNotEmpty()) i else (i - 1 downTo 0).firstOrNull { !body.lines[it].contains("수량") && !body.lines[it].startsWith("옵션") } ?: continue
+            val name = head.ifEmpty { body.lines[nameAt] }
+            // 상품명 윗줄이 "택배배송 · 판매자" 꼴이면 판매자 (같은 판매자의 다음 상품에는 이어서 쓴다)
+            body.lines.getOrNull(nameAt - 1)?.takeIf { it.contains("·") }?.let { seller = it.substringAfter("·").trim() }
+            val option = SSG_OPTION.find(optionLine)?.groupValues?.get(1)?.trim().orEmpty()
             out += OrderRecord(
                 src = "ssg", at = at, orderId = orderId,
                 item = if (option.isEmpty() || option == "없음") name else "$name, $option",
-                qty = qty.groupValues[1].toIntOrNull(), orderTotal = total,
+                qty = qty.groupValues[1].toIntOrNull(), seller = seller, orderTotal = total,
             )
+        }
+        return out
+    }
+
+    /**
+     * 네이버페이 온라인 주문 (스마트스토어 등). 표의 줄 순서:
+     *   주문번호 / 주문일자 / 결제상세(주문금액, 결제수단별 금액) / 배송정보(저장하지 않음) /
+     *   주문상품: 상품명, "옵션 : ...", [주문금액, 금액], [수량, n], [배송정보, ...], "상점 | 사업자명 : ..."
+     */
+    private fun naverpayOrder(msg: MailMessage, body: MailBody): List<OrderRecord> {
+        val rows = body.rows
+        val at = Times.iso(msg.sentAt)
+        val orderId = rows.firstOrNull { it.size >= 2 && it[0].compact() == "주문번호" }?.get(1)?.takeWhile { !it.isWhitespace() }
+        val total = rows.firstOrNull { it.size >= 2 && it[0].compact() == "주문금액" }?.let { Amounts.first(it[1]) }
+
+        // 결제수단: 결제상세의 주문금액 줄 다음부터 배송정보 전까지의 [이름, 금액] 줄 (예: 후불결제 28,217원)
+        val detailAt = rows.indexOfFirst { it.size == 1 && it[0].compact() == "결제상세" }
+        val goodsAt = rows.indexOfFirst { it.size == 1 && it[0].compact() == "주문상품" }
+        val payMethod = if (detailAt < 0) null else rows.drop(detailAt + 1)
+            .takeWhile { !(it.size == 1 && it[0].compact() in setOf("배송정보", "주문상품")) }
+            .filter { it.size >= 2 && it[0].compact() != "주문금액" && Amounts.hasAmount(it[1]) }
+            .joinToString(", ") { "${it[0]} ${it[1]}" }
+            .ifEmpty { null }
+
+        val out = ArrayList<OrderRecord>()
+        var from = goodsAt + 1
+        for (i in from until rows.size) {
+            val row = rows[i]
+            if (row.size < 2 || row[0].compact() != "수량") continue
+            val qty = row[1].trim().toIntOrNull() ?: continue
+            val block = rows.subList(from, i)
+            val amount = block.lastOrNull { it.size >= 2 && it[0].compact() == "주문금액" }?.let { Amounts.first(it[1]) }
+            val option = block.lastOrNull { it.size == 1 && it[0].startsWith("옵션") }?.get(0)
+                ?.substringAfter(":")?.trim().orEmpty()
+            // 상품명: 옵션·금액 줄 위의 한 칸짜리 줄 (약관 링크 줄은 뺀다)
+            val name = block.lastOrNull { it.size == 1 && !it[0].startsWith("옵션") && !it[0].contains("약관") && !it[0].contains("사업자명") }
+                ?.get(0) ?: continue
+            val seller = rows.drop(i + 1).take(4).firstOrNull { it.size == 1 && it[0].contains("사업자명") }
+                ?.get(0)?.substringBefore("|")?.trim()?.takeIf { it.isNotEmpty() }
+            out += OrderRecord(
+                src = "naverpay", at = at, orderId = orderId,
+                item = if (option.isEmpty()) name else "$name, $option",
+                qty = qty, amount = amount, seller = seller, orderTotal = total, payMethod = payMethod,
+            )
+            from = i + 1
         }
         return out
     }
@@ -249,6 +304,8 @@ object MailParsers {
     /** 네이버페이 결제 내역: 가맹점과 금액. 온라인 주문이면 상품명이 함께 온다 */
     private fun naverpay(msg: MailMessage): List<OrderRecord> {
         val body = MailBody.of(msg)
+        // 온라인 주문 메일은 "주문상품" 묶음이 있고, 현장 결제 메일은 가맹점명만 있다
+        if (body.rows.any { it.size == 1 && it[0].compact() == "주문상품" }) return naverpayOrder(msg, body)
         val merchant = body.valueOf("가맹점명", "가맹점", "판매자")
         val total = body.amountAfter("최종결제금액", "최종 결제금액", "총 결제 금액", "총 결제금액")
         if (merchant == null && total == null) return emptyList()
