@@ -153,3 +153,36 @@ object Dedupe {
         )
     }
 }
+
+/**
+ * 토스뱅크 카카오톡 알림톡. 예:
+ * "[토스뱅크] 체크카드 국내 결제" / "홍*동님의 생활비 카드" / "5,000원 결제 | 가맹점" / "잔액 165,466원"
+ * 카드 주인 이름은 버리고 카드 이름만 출금처로 쓴다 (토스 앱 알림과 같은 "토스뱅크 <카드 이름>")
+ */
+object TossBankKakaoParser : Parser {
+    const val SENDER = "토스뱅크"
+
+    private val CARD = Regex("""^(?:.+님의\s+)?(.*카드)$""")
+    private val PAID = Regex("""^([\d,]+)\s?원\s*(결제\s?취소|취소|결제)\s*\|\s*(.+)$""")
+
+    override fun parse(n: Incoming, src: String): PaymentRecord? {
+        val lines = n.text.lines().map { Texts.clean(it) }.filter { it.isNotEmpty() }
+        val head = lines.firstOrNull() ?: return null
+        if (!head.startsWith("[토스뱅크]")) return null
+        val paidAt = lines.indexOfFirst { PAID.matches(it) }
+        if (paidAt < 1) return null
+        val paid = PAID.matchEntire(lines[paidAt])!!
+        val card = CARD.matchEntire(lines[paidAt - 1])?.groupValues?.get(1)?.trim() ?: return null
+        val (digits, verb, merchant) = paid.destructured
+        val cancel = verb.contains("취소") || head.contains("취소")
+        return PaymentRecord(
+            src = src,
+            type = if (cancel) RecordType.CANCEL else RecordType.APPROVAL,
+            payMethod = "카드",
+            payFrom = "토스뱅크 $card",
+            amount = Amounts.parse(digits) ?: return null,
+            at = Times.iso(n.postTime),
+            merchant = merchant.trim(),
+        )
+    }
+}

@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.leepy0.notirelay.R
 import io.github.leepy0.notirelay.core.RecordType
+import io.github.leepy0.notirelay.core.Spending
 import io.github.leepy0.notirelay.core.Times
 import io.github.leepy0.notirelay.data.Db
 import io.github.leepy0.notirelay.data.OrderRow
@@ -105,6 +106,8 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
     var dayText by rememberSaveable { mutableStateOf(today.toString()) }
     val day = remember(dayText) { LocalDate.parse(dayText) }
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
+    // 결제수단 분류 필터 (개인·생활비·특수·미분류, null은 전체)
+    var group by rememberSaveable { mutableStateOf<String?>(null) }
     var pickDate by remember { mutableStateOf(false) }
 
     val state = dbState(dayText) { db: Db -> RecordsData(db.records(dayText), db.orders(dayText), sourceLabels(db.targets()), db.payGroups()) }
@@ -138,8 +141,12 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                     modifier = Modifier.padding(16.dp),
                 )
                 is UiState.Content -> {
-                    val rows = if (filter == ORDERS) emptyList() else s.data.rows.filter { matches(filter, it.record.type) }
-                    val orders = if (filter == null || filter == ORDERS) s.data.orders else emptyList()
+                    val sums = Spending.byGroup(s.data.rows.map { it.record }, s.data.groups)
+                    val rows = if (filter == ORDERS) emptyList() else s.data.rows.filter {
+                        matches(filter, it.record.type) &&
+                            (group == null || (Spending.signed(it.record) != null && Spending.groupOf(it.record, s.data.groups) == group))
+                    }
+                    val orders = if ((filter == null && group == null) || filter == ORDERS) s.data.orders else emptyList()
                     when {
                         s.data.rows.isEmpty() && s.data.orders.isEmpty() -> EmptyState(
                             icon = R.drawable.ic_receipt,
@@ -153,12 +160,20 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                             title = "이 종류의 기록이 없습니다",
                             body = "이 날 기록은 결제 ${s.data.rows.size}건, 주문 품목 ${s.data.orders.size}건입니다.",
                             actionLabel = "전체 보기",
-                            onAction = { filter = null },
+                            onAction = {
+                                filter = null
+                                group = null
+                            },
                         )
                         else -> LazyColumn(
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            if (sums.isNotEmpty() && filter != ORDERS) {
+                                item(key = "groups") {
+                                    GroupTotals(sums, selected = group, onSelect = { group = if (group == it) null else it })
+                                }
+                            }
                             if (rows.isNotEmpty()) {
                                 item(key = "summary") {
                                     val waiting = rows.count { !it.uploaded }
@@ -279,6 +294,22 @@ private fun DateBar(day: LocalDate, isToday: Boolean, onPrev: () -> Unit, onNext
             )
         }
         IconButton(onClick = onNext, enabled = !isToday) { AppIcon(R.drawable.ic_chevron_right, contentDescription = "다음 날") }
+    }
+}
+
+/**
+ * 그날 지출의 결제수단 분류별 합계 (승인·자동결제에서 취소를 뺀 값, 입출금·충전 제외).
+ * 누르면 그 분류의 결제만 본다. 분류는 설정 > 결제수단 분류에서 출금처마다 고른다
+ */
+@Composable
+private fun GroupTotals(sums: Map<String, Long>, selected: String?, onSelect: (String) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ListCaption("분류별 지출 · 눌러서 그 분류만 보기")
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            sums.forEach { (g, sum) ->
+                FilterChip(selected = selected == g, onClick = { onSelect(g) }, label = { Text("$g ${won(sum)}") })
+            }
+        }
     }
 }
 

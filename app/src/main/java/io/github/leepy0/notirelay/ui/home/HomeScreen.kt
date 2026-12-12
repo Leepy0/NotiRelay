@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.leepy0.notirelay.R
 import io.github.leepy0.notirelay.core.RecordType
+import io.github.leepy0.notirelay.core.Spending
 import io.github.leepy0.notirelay.core.Times
 import io.github.leepy0.notirelay.data.Db
 import io.github.leepy0.notirelay.data.Prefs
@@ -44,6 +45,7 @@ import io.github.leepy0.notirelay.ui.components.SectionHeader
 import io.github.leepy0.notirelay.ui.components.StatusRow
 import io.github.leepy0.notirelay.ui.components.UiState
 import io.github.leepy0.notirelay.ui.components.dbState
+import io.github.leepy0.notirelay.ui.won
 import io.github.leepy0.notirelay.ui.components.rememberDriveConnect
 import io.github.leepy0.notirelay.ui.components.rememberRefreshTick
 import io.github.leepy0.notirelay.ui.theme.LocalExtraColors
@@ -56,6 +58,8 @@ private data class HomeData(
     val pending: Int,
     /** 다시 올려야 하는 파일 수 (후보 로그 포함) */
     val dirty: Int,
+    /** 이번 달 결제수단 분류별 지출 */
+    val month: Map<String, Long>,
 )
 
 /**
@@ -73,7 +77,13 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenRecords: () -> Unit) {
     val tick = rememberRefreshTick()
     val access = remember(tick) { Access.notificationAccess(ctx) }
     val today = remember(tick) { Times.atSeoul(System.currentTimeMillis()).toLocalDate().toString() }
-    val state = dbState(today) { db: Db -> HomeData(db.countsByType(today), db.pendingCount(), db.dirtyCount()) }
+    val state = dbState(today) { db: Db ->
+        val monthStart = today.substring(0, 8) + "01"
+        HomeData(
+            db.countsByType(today), db.pendingCount(), db.dirtyCount(),
+            Spending.byGroup(db.recordsBetween(monthStart, today), db.payGroups()),
+        )
+    }
     val data = (state as? UiState.Content)?.data
 
     TabScaffold("NotiRelay", onOpenSettings) { inner ->
@@ -170,7 +180,10 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenRecords: () -> Unit) {
                         )
                     }
                     UiState.Empty -> Unit
-                    is UiState.Content -> TodayCard(s.data.today, received = prefs.lastReceivedAt > 0, onOpenRecords = onOpenRecords)
+                    is UiState.Content -> {
+                        TodayCard(s.data.today, received = prefs.lastReceivedAt > 0, onOpenRecords = onOpenRecords)
+                        if (s.data.month.isNotEmpty()) MonthCard(today.substring(5, 7).trimStart('0'), s.data.month)
+                    }
                 }
             }
 
@@ -256,6 +269,31 @@ private fun TodayCard(counts: Map<String, Int>, received: Boolean, onOpenRecords
         ) {
             Text("기록 보기", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
             AppIcon(R.drawable.ic_chevron_right, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** 이번 달 지출을 결제수단 분류별로 (개인·생활비·특수·미분류). 입출금·충전은 빼고, 취소는 뺀 값 */
+@Composable
+private fun MonthCard(month: String, sums: Map<String, Long>) {
+    SectionHeader("${month}월 분류별 지출", sub = "모두 ${won(sums.values.sum())}")
+    SectionCard {
+        Column(Modifier.padding(vertical = 4.dp)) {
+            sums.entries.forEachIndexed { i, (g, sum) ->
+                if (i > 0) RowDivider()
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        g,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (g == Spending.UNGROUPED) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(won(sum), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }

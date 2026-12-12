@@ -37,7 +37,7 @@ object DefaultTargets {
     val all: List<Target> = listOf(
         // 카카오톡 알림톡 발신자. 삼성카드 외 이름은 추정이라 실제 알림을 보고 고친다
         kakao("삼성카드", SRC_SAMSUNGCARD),
-        kakao("MG새마을금고"), kakao("토스"), kakao("네이버페이"), kakao("카카오페이"), kakao("카카오뱅크"),
+        kakao("MG새마을금고"), kakao("토스"), kakao("토스뱅크"), kakao("네이버페이"), kakao("카카오페이"), kakao("카카오뱅크"),
         kakao("신한카드"), kakao("KB국민카드"), kakao("현대카드"), kakao("롯데카드"), kakao("하나카드"),
         kakao("우리카드"), kakao("NH농협카드"), kakao("BC카드"),
         // 카드·간편결제

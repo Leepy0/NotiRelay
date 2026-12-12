@@ -17,6 +17,13 @@ object PayGroups {
     const val SPECIAL = "특수"
     val ALL = listOf(PERSONAL, LIVING, SPECIAL)
 
+    /** 출금처 이름으로 짐작한 분류 (예: "토스뱅크 생활비 카드" → 생활비). 짐작할 수 없으면 null */
+    fun guess(payFrom: String): String? = when {
+        payFrom.contains("생활비") -> LIVING
+        payFrom.contains("용돈") -> PERSONAL
+        else -> null
+    }
+
     /** {"groups":{"삼성카드 1234":"생활비", ...}} */
     fun encode(groups: Map<String, String>): String = JsonObject(
         mapOf("groups" to JsonObject(groups.toSortedMap().mapValues { JsonPrimitive(it.value) })),
@@ -30,5 +37,30 @@ object PayGroups {
                 .mapNotNull { (k, v) -> v.jsonPrimitive.contentOrNull?.takeIf { it in ALL }?.let { k to it } }
                 .toMap()
         }.getOrDefault(emptyMap())
+    }
+}
+
+/** 분류별 지출 합계 */
+object Spending {
+    /** 분류를 정하지 않았거나 출금처를 모르는 기록 */
+    const val UNGROUPED = "미분류"
+
+    /** 지출로 세는 금액: 승인·자동결제는 더하고 취소는 뺀다. 입출금·충전·unknown은 세지 않는다 (null) */
+    fun signed(r: PaymentRecord): Long? = when (r.type) {
+        RecordType.APPROVAL, RecordType.AUTOPAY -> r.amount
+        RecordType.CANCEL -> r.amount?.let { -it }
+        else -> null
+    }
+
+    fun groupOf(r: PaymentRecord, groups: Map<String, String>): String = r.payFrom?.let { groups[it] } ?: UNGROUPED
+
+    /** 분류별 합계. 순서는 개인·생활비·특수·미분류, 센 기록이 있는 분류만 */
+    fun byGroup(records: List<PaymentRecord>, groups: Map<String, String>): Map<String, Long> {
+        val sums = HashMap<String, Long>()
+        for (r in records) {
+            val v = signed(r) ?: continue
+            sums.merge(groupOf(r, groups), v) { a, b -> a + b }
+        }
+        return (PayGroups.ALL + UNGROUPED).filter { it in sums }.associateWith { sums.getValue(it) }
     }
 }

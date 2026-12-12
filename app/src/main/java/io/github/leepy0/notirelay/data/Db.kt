@@ -229,6 +229,44 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         return fixed.size
     }
 
+    /** 기록에 나온 출금처 (중복 없이) */
+    private fun allPayFroms(db: SQLiteDatabase): Set<String> {
+        val out = HashSet<String>()
+        db.rawQuery("SELECT json FROM records WHERE json LIKE ?", arrayOf("%\"pay_from\"%")).use { c ->
+            while (c.moveToNext()) runCatching { Jsonl.decode(c.getString(0)).payFrom }.getOrNull()?.let(out::add)
+        }
+        return out
+    }
+
+    /**
+     * 분류를 정하지 않은 출금처 중 이름으로 짐작되는 것(예: "생활비 카드")에 분류를 넣는다.
+     * 사용자가 고른 분류는 바꾸지 않는다. 바뀌면 Drive의 pay_groups.json을 다시 올린다
+     */
+    private fun guessGroups(db: SQLiteDatabase, froms: Collection<String>) {
+        if (froms.isEmpty()) return
+        val current = PayGroups.decode(
+            db.rawQuery("SELECT v FROM kv WHERE k = ?", arrayOf(KV_PAY_GROUPS)).use { if (it.moveToFirst()) it.getString(0) else null },
+        )
+        val added = froms.filter { it !in current }.mapNotNull { f -> PayGroups.guess(f)?.let { f to it } }
+        if (added.isEmpty()) return
+        db.insertWithOnConflict(
+            "kv", null,
+            ContentValues().apply {
+                put("k", KV_PAY_GROUPS)
+                put("v", PayGroups.encode(current + added))
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+        db.insertWithOnConflict(
+            "dirty_days", null,
+            ContentValues().apply {
+                put("kind", KIND_META)
+                put("day", META_PAY_GROUPS)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE,
+        )
+    }
+
     /** 이미 저장된 기록 중 같은 결제를 알린 줄을 먼저 받은 줄 하나로 합친다 */
     private fun dedupeAll(db: SQLiteDatabase) {
         data class Row(val id: Long, val at: Long, val day: String, var r: PaymentRecord, var gone: Boolean = false, var changed: Boolean = false)
@@ -335,6 +373,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
             try {
                 reparseUnknown(db)
                 dedupeAll(db)
+                guessGroups(db, allPayFroms(db))
                 db.insertWithOnConflict(
                     "kv", null,
                     ContentValues().apply {
@@ -481,6 +520,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
             },
         )
         markDirty(KIND_PAYMENT, day)
+        record.payFrom?.let { guessGroups(writableDatabase, listOf(it)) }
         touched()
         return id
     }
@@ -512,9 +552,15 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
             "id = ?", arrayOf(id.toString()),
         )
         markDirty(KIND_PAYMENT, day)
+        record.payFrom?.let { guessGroups(db, listOf(it)) }
         touched()
         return true
     }
+
+    /** 기간(알림을 받은 날 기준, 양 끝 포함) 안의 결제 기록 */
+    fun recordsBetween(fromDay: String, toDay: String): List<PaymentRecord> =
+        query("SELECT json FROM records WHERE day BETWEEN ? AND ?", fromDay, toDay) { c -> c.getString(0) }
+            .mapNotNull { runCatching { Jsonl.decode(it) }.getOrNull() }
 
     /** 그날(알림을 받은 날) 기록, 최근 것부터 */
     fun records(day: String): List<RecordRow> =

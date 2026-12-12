@@ -126,4 +126,34 @@ class AppPayParsersTest {
         // 같은 출처끼리는 합치지 않는다 (진짜 두 번 결제)
         assertEquals(false, Dedupe.same(npay, npay, 0))
     }
+
+    private fun tossKakao(text: String) =
+        Parsers.toRecord(Incoming(DefaultTargets.KAKAO, TossBankKakaoParser.SENDER, text, t), TossBankKakaoParser.SENDER)
+
+    @Test
+    fun 토스뱅크_카카오톡_체크카드_결제는_카드_이름만_출금처로() {
+        val r = tossKakao("[토스뱅크] 체크카드 국내 결제\n홍*동님의 생활비 카드\n17,000원 결제 | (주)한빛랜드\n잔액 170,466원")
+        assertEquals(RecordType.APPROVAL, r.type)
+        assertEquals(17000L, r.amount)
+        assertEquals("(주)한빛랜드", r.merchant)
+        assertEquals("토스뱅크 생활비 카드", r.payFrom)
+        assertEquals("카드", r.payMethod)
+    }
+
+    @Test
+    fun 토스뱅크_카카오톡_취소와_모르는_형식() {
+        val c = tossKakao("[토스뱅크] 체크카드 결제 취소\n홍*동님의 용돈 카드\n5,000원 결제 취소 | 한빛상회\n잔액 10,000원")
+        assertEquals(RecordType.CANCEL, c.type)
+        assertEquals("토스뱅크 용돈 카드", c.payFrom)
+        val u = tossKakao("[토스뱅크] 이자가 들어왔어요\n1,234원")
+        assertEquals(RecordType.UNKNOWN, u.type)
+    }
+
+    @Test
+    fun 토스_앱과_토스뱅크_카카오톡이_같은_결제를_알리면_합친다() {
+        val app = toss("17,000원 결제", "생활비 카드 | (주)한빛랜드 잔액 170,466원")
+        val kakao = tossKakao("[토스뱅크] 체크카드 국내 결제\n홍*동님의 생활비 카드\n17,000원 결제 | (주)한빛랜드\n잔액 170,466원")
+        assertEquals(app.payFrom, kakao.payFrom)
+        assertEquals(true, Dedupe.same(app, kakao, 2_000))
+    }
 }

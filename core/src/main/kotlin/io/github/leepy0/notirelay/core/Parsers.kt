@@ -7,13 +7,14 @@ fun interface Parser {
 
 object Parsers {
     /** 파서를 고치거나 더할 때마다 올린다. 앱은 이 값이 바뀌면 저장된 unknown 기록을 다시 읽는다 */
-    const val VERSION = 3
+    const val VERSION = 4
 
     private val bySrc: Map<String, Parser> = mapOf(
         DefaultTargets.SRC_SAMSUNGCARD to SamsungCardParser,
         TossParser.PKG to TossParser,
         NaverPayAppParser.PKG to NaverPayAppParser,
         NaverAppParser.PKG to NaverAppParser,
+        TossBankKakaoParser.SENDER to TossBankKakaoParser,
     )
 
     /** 출처 이름이 기기마다 다른 문자 알림: 본문으로 알아보는 파서 */
