@@ -18,6 +18,12 @@ object Amounts {
     /** 본문에서 처음 나오는 금액 (없으면 null) */
     fun first(text: String): Long? = AMOUNT.find(text)?.groupValues?.get(1)?.let(::parse)
 
+    /** "잔액 12,345원"처럼 결제 뒤 남은 돈을 적은 부분 */
+    private val BALANCE = Regex("""잔액\s*:?\s*(\d{1,3}(?:,\d{3})+|\d+)\s?원""")
+
+    /** 잔액 표기를 뺀 문구 (결제 금액과 헷갈리지 않게) */
+    fun withoutBalance(text: String): String = BALANCE.replace(text, " ")
+
     /** "4,594,483" → 4594483 */
     fun parse(digits: String): Long? = digits.replace(",", "").toLongOrNull()
 }

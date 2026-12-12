@@ -8,17 +8,27 @@ fun interface Parser {
 object Parsers {
     private val bySrc: Map<String, Parser> = mapOf(
         DefaultTargets.SRC_SAMSUNGCARD to SamsungCardParser,
+        TossParser.PKG to TossParser,
+        NaverPayAppParser.PKG to NaverPayAppParser,
     )
 
     /** 알림을 결제 기록으로 바꾼다. 맞는 파서가 없거나 형식이 다르면 원문을 담은 unknown 기록 */
     fun toRecord(n: Incoming, src: String): PaymentRecord =
         runCatching { bySrc[src]?.parse(n, src) }.getOrNull() ?: unknown(n, src)
 
-    fun unknown(n: Incoming, src: String): PaymentRecord = PaymentRecord(
-        src = src,
-        type = RecordType.UNKNOWN,
-        amount = Amounts.first(n.text),
-        at = Times.iso(n.postTime),
-        raw = n.text,
-    )
+    /**
+     * 형식을 모르는 알림. 나중에 파서를 만들 수 있게 제목도 원문에 붙인다 (앱 알림은 금액이 제목에 오기도 함).
+     * 금액은 잔액 표기를 빼고 본문, 없으면 제목에서 찾는다
+     */
+    fun unknown(n: Incoming, src: String): PaymentRecord {
+        val title = n.title.trim()
+        val withTitle = title.isNotEmpty() && !n.text.contains(title)
+        return PaymentRecord(
+            src = src,
+            type = RecordType.UNKNOWN,
+            amount = Amounts.first(Amounts.withoutBalance(n.text)) ?: Amounts.first(Amounts.withoutBalance(title)),
+            at = Times.iso(n.postTime),
+            raw = if (withTitle) "[$title] ${n.text}" else n.text,
+        )
+    }
 }

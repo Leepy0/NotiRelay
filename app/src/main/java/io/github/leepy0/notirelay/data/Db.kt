@@ -7,12 +7,15 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import io.github.leepy0.notirelay.core.CollectRules
 import io.github.leepy0.notirelay.core.DefaultTargets
+import io.github.leepy0.notirelay.core.Incoming
 import io.github.leepy0.notirelay.core.MailParsers
 import io.github.leepy0.notirelay.core.PayGroups
 import io.github.leepy0.notirelay.core.Jsonl
 import io.github.leepy0.notirelay.core.OrderJsonl
 import io.github.leepy0.notirelay.core.OrderRecord
 import io.github.leepy0.notirelay.core.PaymentRecord
+import io.github.leepy0.notirelay.core.Parsers
+import io.github.leepy0.notirelay.core.RecordType
 import io.github.leepy0.notirelay.core.Target
 import io.github.leepy0.notirelay.core.TargetKind
 import io.github.leepy0.notirelay.core.Verdict
@@ -60,7 +63,7 @@ data class Candidate(val sender: String, val count: Int)
  * 폰 안의 저장소 (SQLite). 폰의 DB가 기준이고 Drive 파일은 여기서 다시 만들어 덮어쓴다.
  * 쓰기가 일어나면 changes 값이 올라가고, 화면은 그 값을 보고 다시 읽는다
  */
-class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 4) {
+class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db", null, 5) {
 
     companion object {
         const val KIND_PAYMENT = "payment"
@@ -174,6 +177,49 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         if (oldVersion < 3) createMail(db)
         // 4: 결제수단·출금처 칸을 이미 저장한 기록에 채우고, 결제 앱이 아닌 앱의 기록을 지운다
         if (oldVersion < 4) backfillPayFrom(db)
+        // 5: 토스·네이버페이 파서가 생겨, 이미 unknown으로 저장한 기록을 원본 로그로 다시 읽는다
+        if (oldVersion < 5) reparseUnknown(db)
+    }
+
+    /**
+     * unknown 기록을 원본 로그(제목 + 본문)로 다시 파싱한다. 읽히면 기록을 바꾸고, 못 읽어도 제목을 붙인 원문으로 고친다.
+     * 원본 로그는 기록과 같은 수신 시각·출처로 찾는다 (로그 보관 기간 90일 안의 것만)
+     */
+    private fun reparseUnknown(db: SQLiteDatabase) {
+        val fixed = ArrayList<Triple<Long, String, PaymentRecord>>()
+        db.rawQuery("SELECT id, received_at, day, src FROM records WHERE type = ?", arrayOf(RecordType.UNKNOWN)).use { c ->
+            while (c.moveToNext()) {
+                val receivedAt = c.getLong(1)
+                val src = c.getString(3)
+                db.rawQuery(
+                    "SELECT pkg, title, body FROM raw_log WHERE received_at = ? AND src = ? AND keep_body = 1 ORDER BY id LIMIT 1",
+                    arrayOf(receivedAt.toString(), src),
+                ).use { l ->
+                    if (l.moveToFirst()) {
+                        val n = Incoming(pkg = l.getString(0), title = l.getString(1), text = l.getString(2), postTime = receivedAt)
+                        fixed += Triple(c.getLong(0), c.getString(2), Parsers.toRecord(n, src))
+                    }
+                }
+            }
+        }
+        for ((id, day, r) in fixed) {
+            db.update(
+                "records",
+                ContentValues().apply {
+                    put("type", r.type)
+                    put("json", Jsonl.encode(r))
+                },
+                "id = ?", arrayOf(id.toString()),
+            )
+            db.insertWithOnConflict(
+                "dirty_days", null,
+                ContentValues().apply {
+                    put("kind", KIND_PAYMENT)
+                    put("day", day)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+        }
     }
 
     /** 0.1.10 이전에 저장한 기록 손보기. 바뀐 날짜는 Drive 파일을 다시 올린다 */
