@@ -6,6 +6,9 @@ fun interface Parser {
 }
 
 object Parsers {
+    /** 파서를 고치거나 더할 때마다 올린다. 앱은 이 값이 바뀌면 저장된 unknown 기록을 다시 읽는다 */
+    const val VERSION = 2
+
     private val bySrc: Map<String, Parser> = mapOf(
         DefaultTargets.SRC_SAMSUNGCARD to SamsungCardParser,
         TossParser.PKG to TossParser,

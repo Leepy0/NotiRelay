@@ -73,6 +73,8 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         const val KIND_META = "meta"
         const val META_PAY_GROUPS = "pay_groups"
         private const val KV_PAY_GROUPS = "pay_groups"
+        /** unknown 기록을 마지막으로 다시 읽은 파서 버전 */
+        private const val KV_PARSER_VERSION = "parser_version"
 
         @Volatile
         private var instance: Db? = null
@@ -177,29 +179,32 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         if (oldVersion < 3) createMail(db)
         // 4: 결제수단·출금처 칸을 이미 저장한 기록에 채우고, 결제 앱이 아닌 앱의 기록을 지운다
         if (oldVersion < 4) backfillPayFrom(db)
-        // 5: 토스·네이버페이 파서가 생겨, 이미 unknown으로 저장한 기록을 원본 로그로 다시 읽는다
-        if (oldVersion < 5) reparseUnknown(db)
+        // 5: 기록 표는 그대로. unknown 다시 읽기는 onOpen의 파서 버전 확인으로 옮겼다
     }
 
     /**
-     * unknown 기록을 원본 로그(제목 + 본문)로 다시 파싱한다. 읽히면 기록을 바꾸고, 못 읽어도 제목을 붙인 원문으로 고친다.
-     * 원본 로그는 기록과 같은 수신 시각·출처로 찾는다 (로그 보관 기간 90일 안의 것만)
+     * unknown 기록을 지금 파서로 다시 읽는다. 원본 로그(제목 + 본문)가 있으면 그것으로, 없으면 기록에 남은 원문으로.
+     * 원본 로그는 기록과 같은 수신 시각·출처로 찾는다 (로그 보관 기간 90일 안의 것만). 바뀐 기록만 고치고 그날 파일을 다시 올린다
      */
-    private fun reparseUnknown(db: SQLiteDatabase) {
+    private fun reparseUnknown(db: SQLiteDatabase): Int {
         val fixed = ArrayList<Triple<Long, String, PaymentRecord>>()
-        db.rawQuery("SELECT id, received_at, day, src FROM records WHERE type = ?", arrayOf(RecordType.UNKNOWN)).use { c ->
+        db.rawQuery("SELECT id, received_at, day, src, json FROM records WHERE type = ?", arrayOf(RecordType.UNKNOWN)).use { c ->
             while (c.moveToNext()) {
                 val receivedAt = c.getLong(1)
                 val src = c.getString(3)
-                db.rawQuery(
+                val old = c.getString(4)
+                val fromLog = db.rawQuery(
                     "SELECT pkg, title, body FROM raw_log WHERE received_at = ? AND src = ? AND keep_body = 1 ORDER BY id LIMIT 1",
                     arrayOf(receivedAt.toString(), src),
                 ).use { l ->
-                    if (l.moveToFirst()) {
-                        val n = Incoming(pkg = l.getString(0), title = l.getString(1), text = l.getString(2), postTime = receivedAt)
-                        fixed += Triple(c.getLong(0), c.getString(2), Parsers.toRecord(n, src))
-                    }
+                    if (l.moveToFirst()) Incoming(pkg = l.getString(0), title = l.getString(1), text = l.getString(2), postTime = receivedAt) else null
                 }
+                val n = fromLog ?: run {
+                    val raw = runCatching { Jsonl.decode(old) }.getOrNull()?.raw ?: return@run null
+                    Incoming(pkg = src, title = "", text = raw, postTime = receivedAt)
+                } ?: continue
+                val r = Parsers.toRecord(n, src)
+                if (Jsonl.encode(r) != old) fixed += Triple(c.getLong(0), c.getString(2), r)
             }
         }
         for ((id, day, r) in fixed) {
@@ -220,6 +225,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
                 SQLiteDatabase.CONFLICT_IGNORE,
             )
         }
+        return fixed.size
     }
 
     /** 0.1.10 이전에 저장한 기록 손보기. 바뀐 날짜는 Drive 파일을 다시 올린다 */
@@ -268,6 +274,26 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         if (db.isReadOnly) return
         DefaultTargets.all.forEachIndexed { i, t ->
             db.insertWithOnConflict("targets", null, targetValues(t, i), SQLiteDatabase.CONFLICT_IGNORE)
+        }
+        // 파서가 바뀐 뒤 처음 열 때 unknown 기록을 다시 읽는다 (DB 버전을 올리지 않아도 되게)
+        val parserVersion = Parsers.VERSION.toString()
+        val seen = db.rawQuery("SELECT v FROM kv WHERE k = ?", arrayOf(KV_PARSER_VERSION)).use { if (it.moveToFirst()) it.getString(0) else null }
+        if (seen != parserVersion) {
+            db.beginTransaction()
+            try {
+                reparseUnknown(db)
+                db.insertWithOnConflict(
+                    "kv", null,
+                    ContentValues().apply {
+                        put("k", KV_PARSER_VERSION)
+                        put("v", parserVersion)
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
         }
     }
 
