@@ -243,6 +243,9 @@ private fun TodayCard(counts: Map<String, Int>, received: Boolean, onOpenRecords
                 CountCell("승인", counts[RecordType.APPROVAL] ?: 0)
                 CountCell("취소", counts[RecordType.CANCEL] ?: 0)
                 CountCell("자동결제", counts[RecordType.AUTOPAY] ?: 0)
+                // 계좌 입출금은 있는 날만 칸을 보인다 (좁은 화면에서 칸이 너무 작아지지 않게)
+                val account = RecordType.ACCOUNT.sumOf { counts[it] ?: 0 }
+                if (account > 0) CountCell("입출금", account)
                 CountCell("unknown", counts[RecordType.UNKNOWN] ?: 0, warn = true)
             }
         }

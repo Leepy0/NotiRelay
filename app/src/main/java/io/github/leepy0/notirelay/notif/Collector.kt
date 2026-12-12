@@ -48,6 +48,8 @@ object Collector {
             return
         }
         val record = if (decision.verdict == Verdict.SAVE) Parsers.toRecord(n, decision.src ?: n.pkg) else null
+        // 다른 앱이 이미 알린 같은 결제면 그 줄에 합친다 (새 줄을 만들지 않는다)
+        val merged = record != null && db.mergeIntoDuplicate(n.postTime, record)
 
         db.insertLog(
             receivedAt = n.postTime,
@@ -56,14 +58,16 @@ object Collector {
             title = n.title,
             body = if (decision.keepBody) n.text else "",
             verdict = decision.verdict,
-            reason = decision.reason,
+            reason = if (merged) "다른 앱이 알린 같은 결제에 합침" else decision.reason,
             src = decision.src,
             hash = hash,
             extras = if (decision.keepBody) extras else "",
             recordJson = record?.let(Jsonl::encode),
             keepBody = decision.keepBody,
         )
-        if (record != null) {
+        if (merged) {
+            upload(ctx)
+        } else if (record != null) {
             db.insertRecord(n.postTime, day, record)
             upload(ctx)
         } else if (decision.keepBody) {

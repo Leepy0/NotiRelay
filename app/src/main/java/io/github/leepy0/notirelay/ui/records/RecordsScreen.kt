@@ -74,6 +74,9 @@ private data class RecordsData(
 /** 필터 값: 주문 품목만 보기 */
 private const val ORDERS = "order"
 
+/** 출금·입금·충전을 함께 보는 필터 */
+private const val ACCOUNT = "account"
+
 private val ORDER_SOURCES = mapOf("coupang" to "쿠팡", "ssg" to "SSG.COM", "naverpay" to "네이버페이")
 
 /** 종류 필터 (null은 전체) */
@@ -82,9 +85,17 @@ private val FILTERS: List<Pair<String?, String>> = listOf(
     RecordType.APPROVAL to "승인",
     RecordType.CANCEL to "취소",
     RecordType.AUTOPAY to "자동결제",
+    ACCOUNT to "입출금",
     RecordType.UNKNOWN to "unknown",
     ORDERS to "주문 품목",
 )
+
+/** 기록 종류가 필터에 맞는지 */
+private fun matches(filter: String?, type: String): Boolean = when (filter) {
+    null -> true
+    ACCOUNT -> type in RecordType.ACCOUNT
+    else -> type == filter
+}
 
 /** 기록: 날짜별로 저장된 결제 기록을 본다. 날짜는 알림을 받은 날(Drive 파일 날짜와 같다) */
 @Composable
@@ -127,7 +138,7 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                     modifier = Modifier.padding(16.dp),
                 )
                 is UiState.Content -> {
-                    val rows = if (filter == ORDERS) emptyList() else s.data.rows.filter { filter == null || it.record.type == filter }
+                    val rows = if (filter == ORDERS) emptyList() else s.data.rows.filter { matches(filter, it.record.type) }
                     val orders = if (filter == null || filter == ORDERS) s.data.orders else emptyList()
                     when {
                         s.data.rows.isEmpty() && s.data.orders.isEmpty() -> EmptyState(
@@ -154,7 +165,12 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                                     ListCaption(if (waiting > 0) "결제 ${rows.size}건 · 올리지 않은 기록 ${waiting}건" else "결제 ${rows.size}건")
                                 }
                                 items(rows, key = { "r${it.id}" }) { row ->
-                                    RecordItem(row, s.data.labels[row.record.src] ?: row.record.src, s.data.groups)
+                                    RecordItem(
+                                        row,
+                                        // 같은 결제를 알린 다른 앱이 있으면 함께 적는다 (예: 토스 + 네이버페이)
+                                        (listOf(row.record.src) + row.record.alsoSrc.orEmpty()).joinToString(" + ") { s.data.labels[it] ?: it },
+                                        s.data.groups,
+                                    )
                                 }
                             }
                             if (orders.isNotEmpty()) {
@@ -279,6 +295,7 @@ private fun RecordItem(row: RecordRow, srcLabel: String, groups: Map<String, Str
         RecordType.APPROVAL -> R.drawable.ic_card
         RecordType.CANCEL -> R.drawable.ic_undo
         RecordType.AUTOPAY -> R.drawable.ic_repeat
+        in RecordType.ACCOUNT -> R.drawable.ic_receipt
         else -> R.drawable.ic_alert
     }
     val sub = listOfNotNull(
@@ -316,7 +333,13 @@ private fun RecordItem(row: RecordRow, srcLabel: String, groups: Map<String, Str
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    r.amount?.let { if (r.type == RecordType.CANCEL) "-${won(it)}" else won(it) } ?: "금액 없음",
+                    r.amount?.let {
+                        when (r.type) {
+                            RecordType.CANCEL -> "-${won(it)}"
+                            RecordType.DEPOSIT -> "+${won(it)}"
+                            else -> won(it)
+                        }
+                    } ?: "금액 없음",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = content,

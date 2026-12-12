@@ -63,3 +63,93 @@ object Texts {
         s.replace(Regex("[​-‏‪-‮⁦-⁩﻿]"), "")
             .lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
 }
+
+/**
+ * 네이버 앱의 네이버페이 결제 알림. 예: "네이버페이 머니카드 7,400원 결제하였습니다."
+ * 가맹점은 없고 결제수단 이름만 온다. 같은 결제를 네이버페이 앱이 가맹점과 함께 알리면 한 줄로 합친다 (Dedupe)
+ */
+object NaverAppParser : Parser {
+    const val PKG = "com.nhn.android.search"
+
+    private val PAID = Regex("""^(네이버페이[^\d]*?)\s*([\d,]+)\s?원\s*(?:이\s*)?(결제하였습니다|결제되었습니다|결제가?\s?취소되었습니다|취소되었습니다)\.?$""")
+
+    override fun parse(n: Incoming, src: String): PaymentRecord? {
+        val m = PAID.matchEntire(Texts.clean(n.text)) ?: return null
+        val (name, digits, verb) = m.destructured
+        val from = name.trim().takeIf { it != "네이버페이" }
+        return PaymentRecord(
+            src = src,
+            type = if (verb.contains("취소")) RecordType.CANCEL else RecordType.APPROVAL,
+            payMethod = if (from?.contains("카드") == true) "카드" else "간편결제",
+            payFrom = from,
+            amount = Amounts.parse(digits) ?: return null,
+            at = Times.iso(n.postTime),
+        )
+    }
+}
+
+/**
+ * 새마을금고 입출금 문자 (발신자 이름이 기기마다 달라 본문으로 알아본다).
+ * 예: "[Web발신] <새마을금고>123456**7 적요 출금10,000 잔액50,000원 12/12 15:32"
+ * 금액 뒤에 "원"이 없고 잔액이 함께 오므로 출금·입금 금액만 쓴다. 충전 출금은 따로 구분한다
+ */
+object MgBankParser : Parser {
+    private val MOVE = Regex(
+        """<\s*(?:MG)?새마을금고\s*>\s*(\S+)\s+(.*?)\s*(출금|입금)\s*([\d,]+)\s?원?\s+잔액\s*[\d,]+\s?원\s*(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})""",
+    )
+
+    override fun parse(n: Incoming, src: String): PaymentRecord? {
+        val m = MOVE.find(Texts.clean(n.text)) ?: return null
+        val (account, memo, dir, digits, mo, d) = m.destructured
+        val h = m.groupValues[7].toInt()
+        val mi = m.groupValues[8].toInt()
+        val date = Times.resolveDate(mo.toInt(), d.toInt(), n.postTime) ?: return null
+        val at = runCatching { date.atTime(h, mi) }.getOrNull() ?: return null
+        val type = when {
+            dir == "입금" -> RecordType.DEPOSIT
+            memo.contains("충전") -> RecordType.CHARGE
+            else -> RecordType.WITHDRAW
+        }
+        return PaymentRecord(
+            src = src,
+            type = type,
+            payMethod = "계좌",
+            // 계좌번호는 끝 4자리만 남긴다 (문자에서 이미 가운데가 가려져 온다)
+            payFrom = "새마을금고 ${account.takeLast(4)}",
+            amount = Amounts.parse(digits) ?: return null,
+            at = Times.iso(at),
+            merchant = memo.trim().ifEmpty { null },
+        )
+    }
+}
+
+/**
+ * 같은 결제를 여러 앱이 알릴 때 한 줄로 합친다 (예: 토스 카드 알림 + 네이버페이 알림).
+ * 출처가 다르고, 종류와 금액이 같고, 받은 시각이 3분 안이면 같은 결제로 본다
+ */
+object Dedupe {
+    const val WINDOW_MS = 3 * 60_000L
+
+    private val TYPES = setOf(RecordType.APPROVAL, RecordType.CANCEL)
+
+    fun same(keep: PaymentRecord, other: PaymentRecord, gapMs: Long): Boolean =
+        keep.type in TYPES && other.type == keep.type &&
+            keep.amount != null && keep.amount == other.amount &&
+            other.src != keep.src && other.src !in keep.alsoSrc.orEmpty() &&
+            kotlin.math.abs(gapMs) <= WINDOW_MS
+
+    /** keep에 비어 있는 값을 other로 채운다. 출금처는 알 수 있는 쪽을 쓰고, 결제수단도 그 쪽을 따른다 */
+    fun merge(keep: PaymentRecord, other: PaymentRecord): PaymentRecord {
+        val fromOther = keep.payFrom == null && other.payFrom != null
+        return keep.copy(
+            alsoSrc = (keep.alsoSrc.orEmpty() + other.src + other.alsoSrc.orEmpty()).distinct(),
+            cardLast4 = keep.cardLast4 ?: other.cardLast4,
+            payMethod = if (fromOther) other.payMethod else keep.payMethod ?: other.payMethod,
+            payFrom = keep.payFrom ?: other.payFrom,
+            installment = keep.installment ?: other.installment,
+            merchant = keep.merchant ?: other.merchant,
+            dueTotal = keep.dueTotal ?: other.dueTotal,
+            item = keep.item ?: other.item,
+        )
+    }
+}

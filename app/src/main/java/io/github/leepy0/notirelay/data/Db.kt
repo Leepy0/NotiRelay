@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import io.github.leepy0.notirelay.core.CollectRules
 import io.github.leepy0.notirelay.core.DefaultTargets
+import io.github.leepy0.notirelay.core.Dedupe
 import io.github.leepy0.notirelay.core.Incoming
 import io.github.leepy0.notirelay.core.MailParsers
 import io.github.leepy0.notirelay.core.PayGroups
@@ -228,6 +229,57 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         return fixed.size
     }
 
+    /** 이미 저장된 기록 중 같은 결제를 알린 줄을 먼저 받은 줄 하나로 합친다 */
+    private fun dedupeAll(db: SQLiteDatabase) {
+        data class Row(val id: Long, val at: Long, val day: String, var r: PaymentRecord, var gone: Boolean = false, var changed: Boolean = false)
+        val rows = ArrayList<Row>()
+        db.rawQuery(
+            "SELECT id, received_at, day, json FROM records WHERE type IN (?, ?) ORDER BY received_at, id",
+            arrayOf(RecordType.APPROVAL, RecordType.CANCEL),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val r = runCatching { Jsonl.decode(c.getString(3)) }.getOrNull() ?: continue
+                rows += Row(c.getLong(0), c.getLong(1), c.getString(2), r)
+            }
+        }
+        for (i in rows.indices) {
+            val keep = rows[i]
+            if (keep.gone) continue
+            var j = i + 1
+            while (j < rows.size && rows[j].at - keep.at <= Dedupe.WINDOW_MS) {
+                val other = rows[j]
+                if (!other.gone && Dedupe.same(keep.r, other.r, other.at - keep.at)) {
+                    keep.r = Dedupe.merge(keep.r, other.r)
+                    keep.changed = true
+                    other.gone = true
+                }
+                j++
+            }
+        }
+        for (row in rows) {
+            when {
+                row.gone -> db.delete("records", "id = ?", arrayOf(row.id.toString()))
+                row.changed -> db.update(
+                    "records",
+                    ContentValues().apply {
+                        put("json", Jsonl.encode(row.r))
+                        put("uploaded", 0)
+                    },
+                    "id = ?", arrayOf(row.id.toString()),
+                )
+                else -> continue
+            }
+            db.insertWithOnConflict(
+                "dirty_days", null,
+                ContentValues().apply {
+                    put("kind", KIND_PAYMENT)
+                    put("day", row.day)
+                },
+                SQLiteDatabase.CONFLICT_IGNORE,
+            )
+        }
+    }
+
     /** 0.1.10 이전에 저장한 기록 손보기. 바뀐 날짜는 Drive 파일을 다시 올린다 */
     private fun backfillPayFrom(db: SQLiteDatabase) {
         fun dirty(kind: String, day: String) = db.insertWithOnConflict(
@@ -282,6 +334,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
             db.beginTransaction()
             try {
                 reparseUnknown(db)
+                dedupeAll(db)
                 db.insertWithOnConflict(
                     "kv", null,
                     ContentValues().apply {
@@ -430,6 +483,37 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         markDirty(KIND_PAYMENT, day)
         touched()
         return id
+    }
+
+    /**
+     * 다른 앱이 이미 알린 같은 결제가 있으면 그 줄에 합치고 true. 없으면 false (새 줄로 저장해야 함).
+     * 받은 시각 앞뒤 3분 안의 승인·취소 기록에서 찾는다
+     */
+    fun mergeIntoDuplicate(receivedAt: Long, record: PaymentRecord): Boolean {
+        val db = writableDatabase
+        val found = db.rawQuery(
+            "SELECT id, received_at, day, json FROM records WHERE received_at BETWEEN ? AND ? AND type = ? ORDER BY received_at, id",
+            arrayOf((receivedAt - Dedupe.WINDOW_MS).toString(), (receivedAt + Dedupe.WINDOW_MS).toString(), record.type),
+        ).use { c ->
+            var hit: Triple<Long, String, PaymentRecord>? = null
+            while (hit == null && c.moveToNext()) {
+                val old = runCatching { Jsonl.decode(c.getString(3)) }.getOrNull() ?: continue
+                if (Dedupe.same(old, record, receivedAt - c.getLong(1))) hit = Triple(c.getLong(0), c.getString(2), old)
+            }
+            hit
+        } ?: return false
+        val (id, day, old) = found
+        db.update(
+            "records",
+            ContentValues().apply {
+                put("json", Jsonl.encode(Dedupe.merge(old, record)))
+                put("uploaded", 0)
+            },
+            "id = ?", arrayOf(id.toString()),
+        )
+        markDirty(KIND_PAYMENT, day)
+        touched()
+        return true
     }
 
     /** 그날(알림을 받은 날) 기록, 최근 것부터 */

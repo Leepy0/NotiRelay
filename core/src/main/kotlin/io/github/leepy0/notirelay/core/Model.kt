@@ -22,6 +22,14 @@ object RecordType {
     const val APPROVAL = "승인"
     const val CANCEL = "취소"
     const val AUTOPAY = "자동결제"
+    /** 계좌에서 나간 돈 (이체 등) */
+    const val WITHDRAW = "출금"
+    /** 계좌로 들어온 돈 */
+    const val DEPOSIT = "입금"
+    /** 간편결제 머니 충전으로 계좌에서 나간 돈. 실제 지출은 머니 결제로 따로 잡히므로 지출 합계에서 뺀다 */
+    const val CHARGE = "충전"
+    /** 계좌 입출금 종류 */
+    val ACCOUNT = setOf(WITHDRAW, DEPOSIT, CHARGE)
     const val UNKNOWN = "unknown"
 }
 
@@ -33,6 +41,8 @@ object RecordType {
 data class PaymentRecord(
     /** 출처: samsungcard, 그 밖에는 패키지 이름이나 발신자 이름 */
     val src: String,
+    /** 같은 결제를 따로 알린 다른 출처 (한 줄로 합친 경우) */
+    @SerialName("also_src") val alsoSrc: List<String>? = null,
     val type: String,
     @SerialName("card_last4") val cardLast4: String? = null,
     /** 결제수단: 카드, 계좌이체, 간편결제, 자동이체 등 */

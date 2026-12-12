@@ -72,4 +72,58 @@ class AppPayParsersTest {
         val n = Incoming("com.example.pay", "알림", "알림 3,000원 적립", t)
         assertEquals("알림 3,000원 적립", Parsers.unknown(n, "com.example.pay").raw)
     }
+
+    private fun naver(text: String) = Parsers.toRecord(Incoming(NaverAppParser.PKG, "네이버", text, t), NaverAppParser.PKG)
+
+    @Test
+    fun 네이버앱_머니카드_결제() {
+        val r = naver("네이버페이 머니카드 7,400원 결제하였습니다.")
+        assertEquals(RecordType.APPROVAL, r.type)
+        assertEquals(7400L, r.amount)
+        assertEquals("카드", r.payMethod)
+        assertEquals("네이버페이 머니카드", r.payFrom)
+        assertNull(r.merchant)
+    }
+
+    private fun mg(text: String, sender: String = "MG새마을금고") = Parsers.toRecord(Incoming("com.samsung.android.messaging", sender, text, t), sender)
+
+    @Test
+    fun 새마을금고_충전_출금은_충전이고_잔액은_무시() {
+        val r = mg("[Web발신]\n<새마을금고>123456**7 네이버페이충전    출금10,000 잔액50,000원 12/12 15:32")
+        assertEquals(RecordType.CHARGE, r.type)
+        assertEquals(10000L, r.amount)
+        assertEquals("네이버페이충전", r.merchant)
+        assertEquals("계좌", r.payMethod)
+        assertEquals("새마을금고 6**7", r.payFrom)
+        assertEquals("2026-12-12T15:32:00+09:00", r.at)
+    }
+
+    @Test
+    fun 새마을금고_출금과_입금은_발신자_이름과_상관없이_읽는다() {
+        val out = mg("[Web발신]\n<새마을금고>123456**7 홍길동 출금25,000원 잔액25,000원 12/11 09:05", sender = "1500-0000")
+        assertEquals(RecordType.WITHDRAW, out.type)
+        assertEquals(25000L, out.amount)
+        assertEquals("1500-0000", out.src)
+        val inn = mg("[Web발신]\n<새마을금고>123456**7 급여 입금1,000,000 잔액1,050,000원 12/10 08:00")
+        assertEquals(RecordType.DEPOSIT, inn.type)
+        assertEquals(1000000L, inn.amount)
+    }
+
+    @Test
+    fun 다른_앱이_같은_결제를_알리면_합친다() {
+        val npay = Parsers.toRecord(Incoming(NaverPayAppParser.PKG, "네이버페이", "한빛랜드에서 7,400원 결제되었습니다. (결제 수단: 카드 간편결제)", t), NaverPayAppParser.PKG)
+        val card = naver("네이버페이 머니카드 7,400원 결제하였습니다.")
+        assertEquals(true, Dedupe.same(npay, card, 5_000))
+        val m = Dedupe.merge(npay, card)
+        assertEquals("한빛랜드", m.merchant)
+        assertEquals("네이버페이 머니카드", m.payFrom)
+        assertEquals("카드", m.payMethod)
+        assertEquals(listOf(NaverAppParser.PKG), m.alsoSrc)
+        // 이미 합친 출처는 다시 합치지 않고, 금액·시간이 다르면 다른 결제
+        assertEquals(false, Dedupe.same(m, card, 5_000))
+        assertEquals(false, Dedupe.same(npay, card.copy(amount = 7500), 5_000))
+        assertEquals(false, Dedupe.same(npay, card, Dedupe.WINDOW_MS + 1))
+        // 같은 출처끼리는 합치지 않는다 (진짜 두 번 결제)
+        assertEquals(false, Dedupe.same(npay, npay, 0))
+    }
 }
