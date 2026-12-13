@@ -21,6 +21,8 @@ import io.github.leepy0.notirelay.core.Target
 import io.github.leepy0.notirelay.core.TargetKind
 import io.github.leepy0.notirelay.core.Verdict
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.coroutines.flow.update
 
 /** 원본 로그 한 줄: 금액이 들어 있던 알림과 판정 결과 */
@@ -74,6 +76,11 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         const val KIND_META = "meta"
         const val META_PAY_GROUPS = "pay_groups"
         private const val KV_PAY_GROUPS = "pay_groups"
+        /** 자동 분류 키워드 ({"개인":["용돈"], ...}) */
+        private const val KV_PAY_KEYWORDS = "pay_keywords"
+        /** 키워드로 자동 분류한 출금처 목록 */
+        private const val KV_PAY_GROUPS_AUTO = "pay_groups_auto"
+        private val STRINGS = ListSerializer(String.serializer())
         /** unknown 기록을 마지막으로 다시 읽은 파서 버전 */
         private const val KV_PARSER_VERSION = "parser_version"
 
@@ -238,25 +245,65 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         return out
     }
 
-    /**
-     * 분류를 정하지 않은 출금처 중 이름으로 짐작되는 것(예: "생활비 카드")에 분류를 넣는다.
-     * 사용자가 고른 분류는 바꾸지 않는다. 바뀌면 Drive의 pay_groups.json을 다시 올린다
-     */
-    private fun guessGroups(db: SQLiteDatabase, froms: Collection<String>) {
-        if (froms.isEmpty()) return
-        val current = PayGroups.decode(
-            db.rawQuery("SELECT v FROM kv WHERE k = ?", arrayOf(KV_PAY_GROUPS)).use { if (it.moveToFirst()) it.getString(0) else null },
-        )
-        val added = froms.filter { it !in current }.mapNotNull { f -> PayGroups.guess(f)?.let { f to it } }
-        if (added.isEmpty()) return
+    private fun kvOn(db: SQLiteDatabase, key: String): String? =
+        db.rawQuery("SELECT v FROM kv WHERE k = ?", arrayOf(key)).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    private fun putKvOn(db: SQLiteDatabase, key: String, value: String) {
         db.insertWithOnConflict(
             "kv", null,
             ContentValues().apply {
-                put("k", KV_PAY_GROUPS)
-                put("v", PayGroups.encode(current + added))
+                put("k", key)
+                put("v", value)
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
+    }
+
+    /** 키워드로 자동 분류한 출금처 목록 (사용자가 직접 고른 것과 구분해, 키워드가 바뀌면 다시 맞춘다) */
+    private fun autoSet(db: SQLiteDatabase): MutableSet<String> =
+        runCatching { Jsonl.json.decodeFromString(STRINGS, kvOn(db, KV_PAY_GROUPS_AUTO) ?: "[]") }.getOrDefault(emptyList()).toMutableSet()
+
+    private fun saveAutoSet(db: SQLiteDatabase, set: Set<String>) =
+        putKvOn(db, KV_PAY_GROUPS_AUTO, Jsonl.json.encodeToString(STRINGS, set.sorted()))
+
+    /**
+     * 0.1.15는 자동 분류를 따로 표시하지 않았다. 기본 키워드로 짐작한 값과 같은 분류는 자동으로 넣은 것으로 본다
+     * (키워드를 지우면 함께 풀리게)
+     */
+    private fun markGuessedAsAuto(db: SQLiteDatabase) {
+        if (kvOn(db, KV_PAY_GROUPS_AUTO) != null) return
+        val groups = PayGroups.decode(kvOn(db, KV_PAY_GROUPS))
+        saveAutoSet(db, groups.filter { (from, g) -> PayGroups.guess(from) == g }.keys)
+    }
+
+    /**
+     * 키워드로 출금처 분류를 맞춘다. 사용자가 직접 고른 분류는 건드리지 않는다.
+     * 분류가 없던 출금처는 키워드에 맞으면 분류를 넣고, 자동으로 넣었던 출금처는 키워드가 바뀌면 다시 맞춘다(맞는 게 없으면 미분류).
+     * 바뀌면 Drive의 pay_groups.json을 다시 올린다
+     */
+    private fun guessGroups(db: SQLiteDatabase, froms: Collection<String>) {
+        if (froms.isEmpty()) return
+        val groups = PayGroups.decode(kvOn(db, KV_PAY_GROUPS)).toMutableMap()
+        val keywords = PayGroups.decodeKeywords(kvOn(db, KV_PAY_KEYWORDS))
+        val auto = autoSet(db)
+        var changed = false
+        for (from in froms.toSet()) {
+            val manual = from in groups && from !in auto
+            if (manual) continue
+            val guess = PayGroups.guess(from, keywords)
+            if (guess == groups[from]) continue
+            if (guess == null) {
+                groups.remove(from)
+                auto.remove(from)
+            } else {
+                groups[from] = guess
+                auto.add(from)
+            }
+            changed = true
+        }
+        if (!changed) return
+        putKvOn(db, KV_PAY_GROUPS, PayGroups.encode(groups))
+        saveAutoSet(db, auto)
         db.insertWithOnConflict(
             "dirty_days", null,
             ContentValues().apply {
@@ -373,6 +420,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
             try {
                 reparseUnknown(db)
                 dedupeAll(db)
+                markGuessedAsAuto(db)
                 guessGroups(db, allPayFroms(db))
                 db.insertWithOnConflict(
                     "kv", null,
@@ -722,14 +770,37 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
 
     /** group이 null이면 분류를 지운다. Drive의 meta/pay_groups.json을 다시 올리도록 표시한다 */
     fun setPayGroup(payFrom: String, group: String?) {
+        val db = writableDatabase
         val map = payGroups().toMutableMap()
         if (group == null) map.remove(payFrom) else map[payFrom] = group
         setKv(KV_PAY_GROUPS, PayGroups.encode(map))
+        // 사용자가 직접 고른 분류: 키워드가 바뀌어도 다시 맞추지 않는다 (미분류로 되돌린 것은 다음 키워드 변경 때 다시 맞춘다)
+        val auto = autoSet(db)
+        if (auto.remove(payFrom)) saveAutoSet(db, auto)
         markDirty(KIND_META, META_PAY_GROUPS)
         touched()
     }
 
-    fun payGroupsJson(): String = PayGroups.encode(payGroups())
+    /** 분류별 자동 분류 키워드 */
+    fun payKeywords(): Map<String, List<String>> = PayGroups.decodeKeywords(kv(KV_PAY_KEYWORDS))
+
+    /** 키워드를 저장하고, 기록에 나온 출금처의 자동 분류를 새 키워드로 다시 맞춘다 */
+    fun setPayKeywords(keywords: Map<String, List<String>>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            putKvOn(db, KV_PAY_KEYWORDS, PayGroups.encodeKeywords(keywords))
+            guessGroups(db, payFroms().map { it.first })
+            // 키워드도 pay_groups.json에 함께 올린다
+            markDirty(KIND_META, META_PAY_GROUPS)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        touched()
+    }
+
+    fun payGroupsJson(): String = PayGroups.encode(payGroups(), payKeywords())
 
     /** 기록과 주문 품목에 나온 출금처와 건수 (많은 순). 분류만 남은 출금처도 0건으로 넣는다 */
     fun payFroms(): List<Pair<String, Int>> {

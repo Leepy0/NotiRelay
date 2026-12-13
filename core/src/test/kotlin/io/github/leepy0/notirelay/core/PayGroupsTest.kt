@@ -47,4 +47,22 @@ class PayGroupsTest {
         assertEquals(7890L, sums[PayGroups.PERSONAL])
         assertEquals(3000L, sums[Spending.UNGROUPED])
     }
+
+    @Test
+    fun `사용자가 정한 키워드로 분류하고 저장했다 다시 읽는다`() {
+        val kw = mapOf(PayGroups.PERSONAL to listOf("용돈", "내 카드"), PayGroups.LIVING to listOf("생활비"), PayGroups.SPECIAL to listOf("경조사"))
+        assertEquals(kw, PayGroups.decodeKeywords(PayGroups.encodeKeywords(kw)))
+        assertEquals(PayGroups.PERSONAL, PayGroups.guess("토스뱅크 내 카드", kw))
+        assertEquals(PayGroups.SPECIAL, PayGroups.guess("가나은행 경조사 통장", kw))
+        assertEquals(null, PayGroups.guess("토스뱅크 용돈 카드", mapOf(PayGroups.PERSONAL to emptyList())))
+        // 저장한 적 없거나 깨진 값은 기본값, 빈 키워드와 모르는 분류는 버린다
+        assertEquals(PayGroups.DEFAULT_KEYWORDS, PayGroups.decodeKeywords(null))
+        assertEquals(listOf("용돈"), PayGroups.decodeKeywords("""{"개인":["용돈"," ",""],"기타":["x"]}""")[PayGroups.PERSONAL])
+        assertEquals(null, PayGroups.cleanKeyword("  "))
+        assertEquals("용돈", PayGroups.cleanKeyword(" 용돈 "))
+        assertEquals(
+            """{"groups":{"가":"개인"},"keywords":{"개인":["용돈"],"생활비":["생활비"],"특수":[]}}""",
+            PayGroups.encode(mapOf("가" to "개인"), PayGroups.DEFAULT_KEYWORDS),
+        )
+    }
 }
