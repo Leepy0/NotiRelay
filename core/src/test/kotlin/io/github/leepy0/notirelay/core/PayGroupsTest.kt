@@ -79,4 +79,26 @@ class PayGroupsTest {
         assertEquals(listOf("생활비", "새마을금고"), merged[PayGroups.LIVING])
         assertEquals(merged, PayGroups.withMgNaverpay(merged))
     }
+
+    @Test
+    fun `출금처별 합계와 지출에서 뺀 것`() {
+        val groups = mapOf("가나카드" to PayGroups.LIVING, "다라카드" to PayGroups.LIVING)
+        val list = listOf(
+            rec(RecordType.APPROVAL, 17000, "가나카드"),
+            rec(RecordType.APPROVAL, 30000, "다라카드"),
+            rec(RecordType.CANCEL, 2000, "가나카드"),
+            rec(RecordType.APPROVAL, 3000, null),
+            rec(RecordType.CHARGE, 10000, "마바은행"),
+            rec(RecordType.CHARGE, 5000, "마바은행"),
+            rec(RecordType.DEPOSIT, 1000, "마바은행"),
+            rec(RecordType.UNKNOWN, 999, null),
+        )
+        val by = Spending.byGroupAndFrom(list, groups)
+        assertEquals(listOf("다라카드" to 30000L, "가나카드" to 15000L), by[PayGroups.LIVING])
+        assertEquals(listOf(Spending.UNKNOWN_FROM to 3000L), by[Spending.UNGROUPED])
+        val ex = Spending.excluded(list)
+        assertEquals(mapOf(RecordType.CHARGE to 15000L, RecordType.DEPOSIT to 1000L), ex.account)
+        assertEquals(listOf(RecordType.CHARGE, RecordType.DEPOSIT), ex.account.keys.toList())
+        assertEquals(1, ex.unknown)
+    }
 }

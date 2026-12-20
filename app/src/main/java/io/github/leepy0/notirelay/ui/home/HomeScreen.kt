@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.leepy0.notirelay.R
@@ -58,8 +59,10 @@ private data class HomeData(
     val pending: Int,
     /** 다시 올려야 하는 파일 수 (후보 로그 포함) */
     val dirty: Int,
-    /** 이번 달 결제수단 분류별 지출 */
-    val month: Map<String, Long>,
+    /** 이번 달 결제수단 분류별, 그 안에서 출금처별 지출 */
+    val month: Map<String, List<Pair<String, Long>>>,
+    /** 이번 달 지출 합계에서 뺀 것 (충전·출금·입금, 확인 필요) */
+    val excluded: Spending.Excluded,
 )
 
 /**
@@ -79,9 +82,11 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenRecords: () -> Unit) {
     val today = remember(tick) { Times.atSeoul(System.currentTimeMillis()).toLocalDate().toString() }
     val state = dbState(today) { db: Db ->
         val monthStart = today.substring(0, 8) + "01"
+        val monthRecords = db.recordsBetween(monthStart, today)
         HomeData(
             db.countsByType(today), db.pendingCount(), db.dirtyCount(),
-            Spending.byGroup(db.recordsBetween(monthStart, today), db.payGroups()),
+            Spending.byGroupAndFrom(monthRecords, db.payGroups()),
+            Spending.excluded(monthRecords),
         )
     }
     val data = (state as? UiState.Content)?.data
@@ -182,7 +187,9 @@ fun HomeScreen(onOpenSettings: () -> Unit, onOpenRecords: () -> Unit) {
                     UiState.Empty -> Unit
                     is UiState.Content -> {
                         TodayCard(s.data.today, received = prefs.lastReceivedAt > 0, onOpenRecords = onOpenRecords)
-                        if (s.data.month.isNotEmpty()) MonthCard(today.substring(5, 7).trimStart('0'), s.data.month)
+                        if (s.data.month.isNotEmpty() || !s.data.excluded.isEmpty) {
+                            MonthCard(today.substring(5, 7).trimStart('0'), s.data.month, s.data.excluded)
+                        }
                     }
                 }
             }
@@ -273,28 +280,59 @@ private fun TodayCard(counts: Map<String, Int>, received: Boolean, onOpenRecords
     }
 }
 
-/** 이번 달 지출을 결제수단 분류별로 (개인·생활비·특수·미분류). 입출금·충전은 빼고, 취소는 뺀 값 */
+/**
+ * 이번 달 지출: 결제수단 분류별 합계와 그 안의 출금처별 합계 (승인·자동결제에서 취소를 뺀 값).
+ * 충전·출금·입금과 형식을 모르는 알림은 합계에 넣지 않고 아래에 따로 보인다 (두 번 세지 않게)
+ */
 @Composable
-private fun MonthCard(month: String, sums: Map<String, Long>) {
-    SectionHeader("${month}월 분류별 지출", sub = "모두 ${won(sums.values.sum())}")
+private fun MonthCard(month: String, sums: Map<String, List<Pair<String, Long>>>, excluded: Spending.Excluded) {
+    val scheme = MaterialTheme.colorScheme
+    SectionHeader("${month}월 분류별 지출", sub = "모두 ${won(sums.values.sumOf { list -> list.sumOf { it.second } })}")
     SectionCard {
         Column(Modifier.padding(vertical = 4.dp)) {
-            sums.entries.forEachIndexed { i, (g, sum) ->
+            sums.entries.forEachIndexed { i, (g, froms) ->
                 if (i > 0) RowDivider()
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        g,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = if (g == Spending.UNGROUPED) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(won(sum), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                AmountRow(g, froms.sumOf { it.second }, strong = true, muted = g == Spending.UNGROUPED)
+                // 출금처별: 한 단계 들여 쓰고 보조 글자색
+                froms.forEach { (from, sum) -> AmountRow(from, sum, indent = true) }
+            }
+            if (!excluded.isEmpty) {
+                RowDivider()
+                Text(
+                    "지출 합계에 넣지 않은 것",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                )
+                excluded.account.forEach { (type, sum) -> AmountRow(type, sum, indent = true) }
+                if (excluded.unknown > 0) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(start = 32.dp, end = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AppIcon(R.drawable.ic_alert, size = 16.dp, tint = scheme.onSurfaceVariant)
+                        Text("확인 필요", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                        Text("${excluded.unknown}건", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                    }
                 }
             }
         }
+    }
+}
+
+/** 이름과 금액 한 줄. strong은 분류 합계, indent는 그 아래 출금처·항목 */
+@Composable
+private fun AmountRow(label: String, amount: Long, strong: Boolean = false, indent: Boolean = false, muted: Boolean = false) {
+    val scheme = MaterialTheme.colorScheme
+    val style = if (strong) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium
+    val color = if (indent || muted) scheme.onSurfaceVariant else scheme.onSurface
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = if (strong) 48.dp else 40.dp).padding(start = if (indent) 32.dp else 16.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = style, color = color, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(won(amount), style = style, color = color, fontWeight = if (strong) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 

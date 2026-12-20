@@ -108,4 +108,42 @@ object Spending {
         }
         return (PayGroups.ALL + UNGROUPED).filter { it in sums }.associateWith { sums.getValue(it) }
     }
+
+    /** 출금처를 모르는 결제 (네이버페이 카드 간편결제처럼 카드가 안 적힌 알림) */
+    const val UNKNOWN_FROM = "출금처 모름"
+
+    /** 분류 안에서 출금처별 합계 (금액 큰 순). 분류 순서는 byGroup과 같다 */
+    fun byGroupAndFrom(records: List<PaymentRecord>, groups: Map<String, String>): Map<String, List<Pair<String, Long>>> {
+        val sums = HashMap<String, HashMap<String, Long>>()
+        for (r in records) {
+            val v = signed(r) ?: continue
+            sums.getOrPut(groupOf(r, groups)) { HashMap() }.merge(r.payFrom ?: UNKNOWN_FROM, v) { a, b -> a + b }
+        }
+        return (PayGroups.ALL + UNGROUPED).filter { it in sums }.associateWith { g ->
+            sums.getValue(g).entries.sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key }).map { it.key to it.value }
+        }
+    }
+
+    /** 지출 합계에서 뺀 것 */
+    data class Excluded(
+        /** 충전·출금·입금 종류별 합계 (있는 것만, 충전·출금·입금 순) */
+        val account: Map<String, Long>,
+        /** 형식을 모르는 알림 건수 (금액이 틀릴 수 있어 합계에 넣지 않고 확인이 필요함) */
+        val unknown: Int,
+    ) {
+        val isEmpty: Boolean get() = account.isEmpty() && unknown == 0
+    }
+
+    fun excluded(records: List<PaymentRecord>): Excluded {
+        val sums = HashMap<String, Long>()
+        var unknown = 0
+        for (r in records) {
+            when (r.type) {
+                in RecordType.ACCOUNT -> sums.merge(r.type, r.amount ?: 0) { a, b -> a + b }
+                RecordType.UNKNOWN -> unknown++
+            }
+        }
+        val order = listOf(RecordType.CHARGE, RecordType.WITHDRAW, RecordType.DEPOSIT)
+        return Excluded(order.filter { it in sums }.associateWith { sums.getValue(it) }, unknown)
+    }
 }

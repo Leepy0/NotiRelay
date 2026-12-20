@@ -169,9 +169,10 @@ fun RecordsScreen(onOpenSettings: () -> Unit) {
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (sums.isNotEmpty() && filter != ORDERS) {
+                            val excluded = Spending.excluded(s.data.rows.map { it.record })
+                            if ((sums.isNotEmpty() || !excluded.isEmpty) && filter != ORDERS) {
                                 item(key = "groups") {
-                                    GroupTotals(sums, selected = group, onSelect = { group = if (group == it) null else it })
+                                    GroupTotals(sums, excluded, selected = group, onSelect = { group = if (group == it) null else it })
                                 }
                             }
                             if (rows.isNotEmpty()) {
@@ -302,13 +303,21 @@ private fun DateBar(day: LocalDate, isToday: Boolean, onPrev: () -> Unit, onNext
  * 누르면 그 분류의 결제만 본다. 분류는 설정 > 결제수단 분류에서 출금처마다 고른다
  */
 @Composable
-private fun GroupTotals(sums: Map<String, Long>, selected: String?, onSelect: (String) -> Unit) {
+private fun GroupTotals(sums: Map<String, Long>, excluded: Spending.Excluded, selected: String?, onSelect: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        ListCaption("분류별 지출 · 눌러서 그 분류만 보기")
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            sums.forEach { (g, sum) ->
-                FilterChip(selected = selected == g, onClick = { onSelect(g) }, label = { Text("$g ${won(sum)}") })
+        if (sums.isNotEmpty()) {
+            ListCaption("분류별 지출 · 눌러서 그 분류만 보기")
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                sums.forEach { (g, sum) ->
+                    FilterChip(selected = selected == g, onClick = { onSelect(g) }, label = { Text("$g ${won(sum)}") })
+                }
             }
+        }
+        // 충전·입출금과 형식을 모르는 알림은 지출 합계에 넣지 않았다는 것을 밝힌다
+        if (!excluded.isEmpty) {
+            val parts = excluded.account.map { (type, sum) -> "$type ${won(sum)}" } +
+                listOfNotNull(if (excluded.unknown > 0) "확인 필요 ${excluded.unknown}건" else null)
+            ListCaption("합계에서 뺀 것: " + parts.joinToString(" · "))
         }
     }
 }
