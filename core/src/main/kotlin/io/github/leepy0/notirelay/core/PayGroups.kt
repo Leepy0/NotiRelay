@@ -19,7 +19,22 @@ object PayGroups {
     val ALL = listOf(PERSONAL, LIVING, SPECIAL)
 
     /** 자동 분류 키워드 기본값 (사용자가 설정에서 더하고 뺄 수 있다) */
-    val DEFAULT_KEYWORDS: Map<String, List<String>> = mapOf(PERSONAL to listOf("용돈"), LIVING to listOf("생활비"), SPECIAL to emptyList())
+    val DEFAULT_KEYWORDS: Map<String, List<String>> =
+        mapOf(PERSONAL to listOf("용돈", "새마을금고", "네이버페이"), LIVING to listOf("생활비"), SPECIAL to emptyList())
+
+    /**
+     * 개인 용돈: 새마을금고 계좌와, 그 계좌에서 충전·출금되는 네이버페이(머니카드·머니·계좌 결제).
+     * 2026-12-20 사용자가 "출금처가 새마을금고, 결제수단이 네이버페이인 경우"를 개인으로 정함.
+     * 네이버페이 카드 간편결제는 카드를 알 수 있을 때 그 카드 이름이 출금처가 되므로 여기에 걸리지 않는다
+     */
+    val MG_NAVERPAY = listOf("새마을금고", "네이버페이")
+
+    /** 저장된 키워드에 개인 용돈 키워드를 더한다 (다른 분류에 이미 있으면 그대로 둔다) */
+    fun withMgNaverpay(keywords: Map<String, List<String>>): Map<String, List<String>> {
+        val used = keywords.values.flatten().toSet()
+        val add = MG_NAVERPAY.filter { it !in used }
+        return if (add.isEmpty()) keywords else keywords + (PERSONAL to keywords[PERSONAL].orEmpty() + add)
+    }
 
     /** 키워드 한 개의 최대 길이 */
     const val KEYWORD_MAX = 20

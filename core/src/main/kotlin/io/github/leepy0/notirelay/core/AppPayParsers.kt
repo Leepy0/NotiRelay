@@ -32,7 +32,7 @@ object TossParser : Parser {
 /**
  * 네이버페이 앱의 결제 알림.
  * 예: "가맹점에서 30,900원 결제되었습니다. (결제 수단: 카드 간편결제)"
- * 카드 간편결제는 어느 카드인지 알림에 없어 출금처를 비워 둔다. 머니·포인트 결제만 출금처를 채운다
+ * 카드 간편결제는 어느 카드인지 알림에 없어 출금처를 비워 둔다. 머니·포인트와 계좌 결제만 출금처를 채운다
  */
 object NaverPayAppParser : Parser {
     const val PKG = "com.naverfin.payapp"
@@ -43,7 +43,14 @@ object NaverPayAppParser : Parser {
         val m = PAID.matchEntire(Texts.clean(n.text)) ?: return null
         val (merchant, digits, verb, method) = m.destructured
         val payMethod = method.trim().ifEmpty { null }
-        val payFrom = payMethod?.let { if (it.contains("머니") || it.contains("포인트")) "네이버페이 머니·포인트" else null }
+        // 머니·포인트와 계좌 간편결제는 네이버페이에 연결한 계좌에서 나간다. 카드 간편결제는 어느 카드인지 알 수 없다
+        val payFrom = payMethod?.let {
+            when {
+                it.contains("머니") || it.contains("포인트") -> "네이버페이 머니·포인트"
+                it.contains("계좌") -> "네이버페이 계좌"
+                else -> null
+            }
+        }
         return PaymentRecord(
             src = src,
             type = if (verb.contains("취소")) RecordType.CANCEL else RecordType.APPROVAL,

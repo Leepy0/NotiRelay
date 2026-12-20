@@ -7,7 +7,7 @@ fun interface Parser {
 
 object Parsers {
     /** 파서나 자동 분류를 고칠 때마다 올린다. 앱은 이 값이 바뀌면 저장된 unknown 기록을 다시 읽고 중복·분류를 다시 맞춘다 */
-    const val VERSION = 5
+    const val VERSION = 6
 
     private val bySrc: Map<String, Parser> = mapOf(
         DefaultTargets.SRC_SAMSUNGCARD to SamsungCardParser,

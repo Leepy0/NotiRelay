@@ -81,6 +81,8 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
         /** 키워드로 자동 분류한 출금처 목록 */
         private const val KV_PAY_GROUPS_AUTO = "pay_groups_auto"
         private val STRINGS = ListSerializer(String.serializer())
+        /** 개인 용돈 키워드를 한 번 더했는지 */
+        private const val KV_KW_MG_NAVERPAY = "kw_mg_naverpay"
         /** unknown 기록을 마지막으로 다시 읽은 파서 버전 */
         private const val KV_PARSER_VERSION = "parser_version"
 
@@ -277,6 +279,18 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
     }
 
     /**
+     * 0.1.17: 키워드를 이미 저장했으면 개인 용돈 키워드(새마을금고, 네이버페이)를 한 번만 더한다.
+     * 저장한 적 없으면 기본값에 이미 들어 있다. 사용자가 나중에 지우면 다시 넣지 않는다
+     */
+    private fun addMgNaverpayKeywords(db: SQLiteDatabase) {
+        if (kvOn(db, KV_KW_MG_NAVERPAY) != null) return
+        kvOn(db, KV_PAY_KEYWORDS)?.let { saved ->
+            putKvOn(db, KV_PAY_KEYWORDS, PayGroups.encodeKeywords(PayGroups.withMgNaverpay(PayGroups.decodeKeywords(saved))))
+        }
+        putKvOn(db, KV_KW_MG_NAVERPAY, "1")
+    }
+
+    /**
      * 키워드로 출금처 분류를 맞춘다. 사용자가 직접 고른 분류는 건드리지 않는다.
      * 분류가 없던 출금처는 키워드에 맞으면 분류를 넣고, 자동으로 넣었던 출금처는 키워드가 바뀌면 다시 맞춘다(맞는 게 없으면 미분류).
      * 바뀌면 Drive의 pay_groups.json을 다시 올린다
@@ -421,6 +435,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "notirelay.db
                 reparseUnknown(db)
                 dedupeAll(db)
                 markGuessedAsAuto(db)
+                addMgNaverpayKeywords(db)
                 guessGroups(db, allPayFroms(db))
                 db.insertWithOnConflict(
                     "kv", null,

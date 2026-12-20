@@ -61,6 +61,8 @@ class AppPayParsersTest {
     fun 네이버페이_머니_결제와_취소() {
         val money = npay("한빛서점에서 4,500원 결제되었습니다. (결제 수단: 네이버페이 머니)")
         assertEquals("네이버페이 머니·포인트", money.payFrom)
+        val account = npay("한빛서점에서 4,500원 결제되었습니다. (결제 수단: 계좌 간편결제)")
+        assertEquals("네이버페이 계좌", account.payFrom)
         val cancel = npay("한빛서점에서 4,500원 결제가 취소되었습니다.")
         assertEquals(RecordType.CANCEL, cancel.type)
         assertEquals(4500L, cancel.amount)
