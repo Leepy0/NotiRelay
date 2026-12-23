@@ -138,6 +138,7 @@ test('매일 실행: 모르는 이름만 한 번 묻고, 확신이 높은 것만
   ]);
   assert.ok(!t.requests[0].options.payload.includes('비밀 비고'));
   assert.ok(!t.requests[0].req.output_config.format.schema.properties.results.items.properties.category.enum.includes('고정비'));
+  assert.ok(t.requests[0].req.output_config.format.schema.properties.results.items.properties.category.enum.includes('여행'));
   const month = t.book.getSheetByName('2026-12').cells;
   assert.deepEqual(month.slice(1).map((r) => r[4]),
     ['외식·배달', '외식·배달', '외식·배달', '미분류', '육아', '미분류', '미분류', '미분류', '미분류', '미분류']);
