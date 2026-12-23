@@ -43,8 +43,9 @@ class Sheet {
   }
 }
 
-/** respond(이름 목록, 호출 번호) → {code, body} */
-function load(months, respond, key = 'sk-ant-test') {
+/** respond(이름 목록, 호출 번호), search(이름, 요청) → {code, body} */
+function load(months, respond, search = () => found('미분류', '낮음'), key = 'sk-ant-test') {
+  const searches = [];
   const sheets = Object.entries(months).map(([n, rows]) => new Sheet(n, [HEAD, ...rows]));
   const requests = [];
   const alerts = [];
@@ -62,9 +63,10 @@ function load(months, respond, key = 'sk-ant-test') {
     UrlFetchApp: {
       fetch(url, options) {
         const req = JSON.parse(options.payload);
-        requests.push({ url, options, req });
-        const names = JSON.parse(req.messages[0].content);
-        const r = respond(names, requests.length);
+        const input = JSON.parse(req.messages[0].content);
+        if (req.tools) searches.push(req);
+        else requests.push({ url, options, req });
+        const r = req.tools ? search(input.이름, req) : respond(input, requests.length);
         return { getResponseCode: () => r.code ?? 200, getContentText: () => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body)) };
       },
     },
@@ -77,12 +79,20 @@ function load(months, respond, key = 'sk-ant-test') {
     range.setValue(value);
     ctx.onEdit({ range });
   };
-  return { ctx, book, requests, alerts, cell, rules, edit };
+  return { ctx, book, requests, searches, alerts, cell, rules, edit };
 }
 
 const ok = (results, stop = 'end_turn') => ({
   body: { stop_reason: stop, content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: JSON.stringify({ results }) }] },
 });
+const URL1 = 'https://example.com/shop';
+const result = { type: 'web_search_tool_result', content: [{ type: 'web_search_result', url: URL1, title: '가게' }] };
+const found = (category, confidence, { url = URL1, blocks = [result], stop = 'end_turn' } = {}) => {
+  const json = JSON.stringify({ category, confidence, business: '업종', url });
+  // 실제 응답처럼 글을 여러 조각으로 나눈다
+  return { body: { stop_reason: stop, content: [{ type: 'text', text: '찾아볼게요 {' }, ...blocks,
+    { type: 'text', text: '결과는 ' + json.slice(0, 12) }, { type: 'text', text: json.slice(12) }] } };
+};
 const never = () => assert.fail('API를 부르면 안 됨');
 
 test('이름 정리: 법인 표기, 공백, 잘린 괄호, 품목 수량', () => {
@@ -216,4 +226,43 @@ test('글자로 저장된 금액을 알리고, 머리글이 다른 탭은 건드
   t.ctx.menuSetup();
   assert.match(t.alerts.at(-1), /숫자가 아닌 줄 1개/);
   assert.equal(t.cell('2026-10', '하나식당'), '미분류');
+});
+
+const unsure = (names) => ok(names.map((n) => ({ id: n.id, category: '미분류', confidence: '낮음' })));
+
+test('웹 검색: 이름만으로 모르는 가맹점만 한 번 찾고, 확실한 것만 쓴다', () => {
+  const answers = {
+    숲카페: found('외식·배달', '높음'), 여러곳: found('식료품', '낮음'), 근거없음: found('식료품', '높음', { url: 'https://example.com/other' }),
+    결과없음: found('식료품', '높음', { blocks: [{ type: 'web_search_tool_result', content: [] }] }),
+  };
+  const t = load({ '2026-12': [...Object.keys(answers).map((n) => line(n, '미분류')), line('모를물건', '미분류', { seller: '쇼핑몰' }), line('NHN KCP', '미분류')] },
+    unsure, (name) => answers[name]);
+  t.ctx.menuSetup();
+  t.ctx.runDaily();
+  assert.deepEqual(t.searches.map((q) => JSON.parse(q.messages[0].content)), Object.keys(answers).map((n) => ({ 이름: n })));
+  assert.equal(t.cell('2026-12', '숲카페'), '외식·배달');
+  for (const n of ['여러곳', '근거없음', '결과없음', '모를물건', 'NHN KCP']) assert.equal(t.cell('2026-12', n), '미분류');
+  assert.deepEqual(t.rules()['숲카페'], ['가맹점', '외식·배달', 'API', '높음']);
+  assert.equal(t.book.getSheetByName('분류표').cells[1][6], '검색: 업종 ' + URL1);
+  assert.equal(t.book.getSheetByName('분류 기록').cells[1][2], 1);
+  t.ctx.runDaily();
+  assert.equal(t.searches.length, 4);
+});
+
+test('웹 검색: 실패하면 다음에 다시 찾고, 멈춘 응답은 이어서 한다', () => {
+  const broken = { type: 'web_search_tool_result', content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } };
+  let mode = 'off';
+  const t = load({ '2026-12': [line('숲카페', '미분류'), line('들카페', '미분류')] }, unsure, (name, req) =>
+    mode === 'off' ? { code: 400, body: { error: { message: 'web search is not enabled' } } }
+      : mode === 'broken' ? found('외식·배달', '높음', { blocks: [broken] })
+        : req.messages.length === 1 ? { body: { stop_reason: 'pause_turn', content: [result] } } : found('외식·배달', '높음', { blocks: [] }));
+  t.ctx.menuSetup();
+  assert.match(t.ctx.classify(true).errors.join(), /not enabled/);
+  assert.equal(t.searches.length, 1); // 설정 오류면 바로 멈춘다
+  mode = 'broken';
+  assert.match(t.ctx.classify(true).errors.join(), /unavailable/);
+  assert.equal(t.cell('2026-12', '숲카페'), '미분류');
+  mode = 'pause';
+  assert.equal(t.ctx.classify(true).filled.api, 2);
+  assert.equal(t.requests.length, 1);
 });
